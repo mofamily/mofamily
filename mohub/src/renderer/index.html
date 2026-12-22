@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>墨枢 MoHub</title>
+    <script>
+      // 必须在模块求值前恢复主题，避免深色首帧先闪白。
+      (() => {
+        let choice = 'system';
+        try {
+          const saved = localStorage.getItem('mohub-theme');
+          if (saved === 'system' || saved === 'light' || saved === 'dark') choice = saved;
+        } catch { /* 隐私模式 */ }
+        const dark = choice === 'dark' || (choice === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.classList.toggle('dark', dark);
+      })();
+    </script>
+    <style>html { background: #f2f3f5; } html.dark { background: #141518; }</style>
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
