@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    // 源码用 .ts 扩展相对导入（node --experimental-strip-types 可直接跑测试），
+    // 编译时 tsc 自动把 .ts 重写为 .js —— 两边兼容的关键开关（TS 5.7+）。
+    "rewriteRelativeImportExtensions": true,
+    "strict": true,
+    "declaration": true,
+    "outDir": "dist",
+    "rootDir": "src",
+    "types": ["node"],
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true
+  },
+  "include": ["src"]
+}

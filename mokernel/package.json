@@ -1,0 +1,36 @@
+{
+  "name": "@mofamily/kernel",
+  "version": "0.1.0",
+  "description": "墨家族统一内核 —— 能力登记 / 适配器 SPI / 数据 schema / 本机协议 / 原子写与 owner 纪律（墨家族 · 规范先行）",
+  "author": "jz",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.20.0 <23"
+  },
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "DISCLAIMER.md",
+    "AI.md"
+  ],
+  "scripts": {
+    "prepare": "npm run build",
+    "build": "tsc -p tsconfig.json && node scripts/fix-dts.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test \"tests/*.test.ts\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.3"
+  }
+}
