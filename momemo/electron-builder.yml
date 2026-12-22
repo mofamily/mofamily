@@ -1,0 +1,36 @@
+beforePack: scripts/materialize-kernel.cjs
+afterPack: scripts/embed-icon.cjs
+appId: cn.mofamily.momemo
+productName: 墨忆
+directories:
+  output: release
+files:
+  - out/**/*
+  - package.json
+  - '!**/*.map'
+extraResources:
+  - from: resources
+    to: resources
+asar: true
+asarUnpack:
+  - '**/*.node'
+  - '**/*.dll'
+win:
+  signAndEditExecutable: false
+  icon: build/icon.png
+  target:
+    - target: nsis
+      arch: [x64]
+  artifactName: 墨忆-${version}-${arch}-安装包.${ext}
+portable:
+  artifactName: 墨忆-${version}-${arch}-便携版.${ext}
+nsis:
+  include: build/installer.nsh
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: 墨忆
+  deleteAppDataOnUninstall: false
+publish: null

@@ -1,0 +1,61 @@
+{
+  "name": "momemo",
+  "version": "0.1.0",
+  "description": "墨忆 MoMemo —— 记忆总线：层级记忆 / 跨软件导入 / 技能分区（墨家族 · 墨忆·留痕）",
+  "author": "jz",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.20.0 <23"
+  },
+  "type": "module",
+  "files": [
+    "out/**/*",
+    "package.json",
+    "electron-builder.yml",
+    "README.md"
+  ],
+  "main": "out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "npm --prefix ../mokb run build && electron-vite build",
+    "start": "npm run build && electron .",
+    "icons": "node scripts/rasterize-icons.mjs",
+    "verify:ui": "node scripts/verify-ui.mjs",
+    "pack": "npm run typecheck && npm test && npm run build && node scripts/build-win.mjs --dir",
+    "dist": "npm run typecheck && npm test && npm run build && node scripts/build-win.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test \"tests/*.test.ts\"",
+    "rebuild:native": "node scripts/rebuild-native.mjs",
+    "rebuild:native:node": "node scripts/rebuild-native.mjs --node"
+  },
+  "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
+    "@mofamily/kernel": "file:../mokernel",
+    "@mofamily/mokb": "file:../mokb",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@zvec/zvec": "^0.4.0",
+    "better-sqlite3": "^11.10.0",
+    "naive-ui": "^2.40.3",
+    "sql.js": "^1.13.0",
+    "vue": "^3.5.13",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/sql.js": "^1.4.9",
+    "@vitejs/plugin-vue": "^5.2.0",
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8",
+    "electron-vite": "^3.0.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.0"
+  },
+  "allowScripts": {
+    "electron@33.4.11": true,
+    "onnxruntime-node@1.30.0": true,
+    "protobufjs@7.6.6": true,
+    "@zvec/zvec@0.4.1": true,
+    "better-sqlite3@11.10.0": true,
+    "esbuild@0.25.12": true
+  }
+}
