@@ -1,0 +1,61 @@
+# 依赖与构建产物（各产品独立工程：mokernel dist 由 npm build 重建）
+node_modules/
+dist/
+out/
+release/
+release-*/
+
+# 日志与临时
+*.log
+*.tmp
+.cache/
+
+# 编辑器与系统
+.vs/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 家族文档站的本地检索索引（zg CLI 建在各扫描源目录，扫描时忽略）
+.zvec-grep/
+
+# TypeScript 增量编译账本（reinstall-deps.ps1 会清理）
+*.tsbuildinfo
+
+# 本机凭据与本地覆盖配置（永不入库）
+.env
+.env.*
+!.env.example
+
+# 工具运行时与临时目录
+.box-agent/
+.box-agent-scratch/
+.opencode/
+
+# 走查截图与临时素材（QA 产物，不入库）
+screenshots/
+
+# 一次性探针 / 临时验证脚本与日志 / UI 调试截图 / 会话计划
+.tmp-verify/
+.tmp-verify-*
+.zcode/
+.zwork/
+20261208/**/shots/
+
+# 可再生的第三方扩展与打包期生成物
+# mokb/build/duckpgq 由 `npm run stage:duckpgq` 从本机 ~/.duckdb/extensions 复制；
+# 各产品 build/icon.ico 由 scripts/embed-icon.cjs 从 build/icon-256.png 动态生成。
+mokb/build/duckpgq/
+*/build/icon.ico
+
+# 各产品内的一次性探针 / 临时核查 / 临时验证脚本与空临时文件
+mohub/scripts/probe-mofang-db.mjs
+mokb/scripts/tmp-prod-check.cjs
+mokb/scripts/diag-graph.ts
+mokb/scripts/v2-diag.ts
+mokb/scripts/v2-probe.ts
+mokb/scripts/v2-duckpgq.ts
+momemo/scripts/probe-embedding.ts
+mokb/scripts/verify-mcp-a-*.mjs
+momemo/scripts/verify-mcp-a-*.mjs
+docs/workbuddy/dev/tmp7aelyzn7
