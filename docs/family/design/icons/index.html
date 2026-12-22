@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>墨家族 · 图标候选选择板</title>
+  <style>
+    :root { color-scheme: dark; --page:#111318; --panel:#191c22; --panel2:#20242c; --line:#303540; --ink:#f2f3f5; --muted:#a5aab4; --faint:#737b88; --gold:#e8a33d; --cyan:#43d9c4; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:radial-gradient(circle at 15% 0%,#1c2730 0,transparent 32%),radial-gradient(circle at 90% 12%,#2a2220 0,transparent 26%),var(--page); color:var(--ink); font-family:"Segoe UI","Microsoft YaHei",sans-serif; }
+    button { font:inherit; }
+    .wrap { width:min(1440px,calc(100% - 64px)); margin:0 auto; padding:54px 0 70px; }
+    .eyebrow { color:var(--cyan); font-size:12px; letter-spacing:.22em; text-transform:uppercase; }
+    h1 { margin:12px 0 12px; font-size:38px; letter-spacing:-.04em; }
+    .lead { max-width:860px; color:var(--muted); font-size:15px; line-height:1.8; }
+    .toolbar { display:flex; align-items:center; justify-content:space-between; gap:20px; margin:28px 0 22px; padding:14px 16px; border:1px solid var(--line); border-radius:14px; background:rgba(25,28,34,.82); backdrop-filter:blur(18px); position:sticky; top:12px; z-index:5; }
+    .modes { display:flex; gap:6px; }
+    .mode,.copy { border:1px solid var(--line); background:var(--panel2); color:var(--muted); border-radius:8px; padding:8px 13px; cursor:pointer; }
+    .mode.active,.copy:hover { color:var(--ink); border-color:#586170; background:#2a303a; }
+    .copy { color:var(--cyan); }
+    .baseline { display:grid; grid-template-columns:1.1fr 1fr 1fr; gap:14px; margin-bottom:34px; }
+    .baseline-card { min-height:174px; display:flex; gap:18px; align-items:center; padding:22px; border:1px solid var(--line); border-radius:16px; background:linear-gradient(145deg,rgba(255,255,255,.045),rgba(255,255,255,.015)); }
+    .baseline-card img { width:82px; height:82px; flex:0 0 auto; filter:drop-shadow(0 12px 20px rgba(0,0,0,.25)); }
+    .baseline-card h2 { margin:0 0 7px; font-size:18px; }
+    .baseline-card p { margin:0; color:var(--muted); font-size:12px; line-height:1.7; }
+    .baseline-card.note { display:block; color:var(--muted); font-size:13px; line-height:1.8; }
+    .baseline-card.note b { color:var(--ink); }
+    .product { margin:0 0 34px; }
+    .product-head { display:flex; align-items:end; justify-content:space-between; gap:24px; margin-bottom:13px; }
+    .product-title { display:flex; align-items:baseline; gap:12px; }
+    .product-title h2 { margin:0; font-size:23px; }
+    .product-title span { color:var(--faint); font-size:12px; letter-spacing:.08em; }
+    .product-desc { color:var(--muted); font-size:12px; }
+    .swatches { display:flex; align-items:center; gap:6px; }
+    .swatches i { width:15px; height:15px; border-radius:50%; border:1px solid rgba(255,255,255,.18); }
+    .options { display:grid; grid-template-columns:repeat(3,1fr); gap:14px; }
+    .option { position:relative; border:1px solid var(--line); border-radius:16px; background:linear-gradient(150deg,rgba(255,255,255,.045),rgba(255,255,255,.012)); padding:20px; cursor:pointer; transition:border-color .16s,transform .16s,background .16s; }
+    .option:hover { transform:translateY(-2px); border-color:#596271; }
+    .option.selected { border-color:var(--cyan); background:linear-gradient(150deg,rgba(67,217,196,.10),rgba(255,255,255,.015)); box-shadow:inset 0 0 0 1px rgba(67,217,196,.22); }
+    .option-top { display:flex; justify-content:space-between; align-items:center; }
+    .badge { color:var(--gold); border:1px solid rgba(232,163,61,.32); background:rgba(232,163,61,.08); padding:3px 8px; border-radius:999px; font-size:10px; }
+    .pick { width:20px; height:20px; border:1px solid #515966; border-radius:50%; display:grid; place-items:center; color:transparent; font-size:12px; }
+    .selected .pick { border-color:var(--cyan); background:var(--cyan); color:#10201d; }
+    .icon-stage { height:164px; display:flex; align-items:center; justify-content:center; gap:26px; }
+    .icon,.mini-stack svg { border-radius:22%; background:linear-gradient(135deg,var(--bg-a),var(--bg-b)); color:var(--mark); }
+    .icon { width:112px; height:112px; filter:drop-shadow(0 16px 20px rgba(0,0,0,.28)); }
+    .mini-stack { display:flex; flex-direction:column; align-items:center; gap:12px; color:var(--faint); font-size:9px; }
+    .mini-stack svg { width:40px; height:40px; }
+    .mini-stack svg.small { width:24px; height:24px; }
+    .option h3 { margin:2px 0 7px; font-size:16px; }
+    .option p { min-height:38px; margin:0; color:var(--muted); font-size:12px; line-height:1.65; }
+    .p-momemo { --bg-a:#65415C; --bg-b:#3D2738; --mark:#F6EFE4; --accent:#E8A33D; }
+    .p-mohub { --bg-a:#7A5A2E; --bg-b:#4B3820; --mark:#F6EFE4; --accent:#E8A33D; }
+    .p-mokb { --bg-a:#2F6B5B; --bg-b:#1E493F; --mark:#F6EFE4; --accent:#E8A33D; }
+    .p-molens { --bg-a:#3E568C; --bg-b:#263555; --mark:#F6EFE4; --accent:#E8A33D; }
+    .p-mochannel { --bg-a:#256B78; --bg-b:#17434D; --mark:#F6EFE4; --accent:#E8A33D; }
+    .p-mokernel { --bg-a:#49515C; --bg-b:#252A32; --mark:#F6EFE4; --accent:#E8A33D; }
+    body[data-mode="dark"] .p-momemo { --bg-a:#1B1F27; --bg-b:#12151B; --mark:#C6A7F2; }
+    body[data-mode="dark"] .p-mohub { --bg-a:#1B1F27; --bg-b:#12151B; --mark:#F2C97D; }
+    body[data-mode="dark"] .p-mokb { --bg-a:#1B1F27; --bg-b:#12151B; --mark:#7FE0C8; }
+    body[data-mode="dark"] .p-molens { --bg-a:#1B1F27; --bg-b:#12151B; --mark:#AFC8FF; }
+    body[data-mode="dark"] .p-mochannel { --bg-a:#1B1F27; --bg-b:#12151B; --mark:#8FE1E5; }
+    body[data-mode="dark"] .p-mokernel { --bg-a:#1B1F27; --bg-b:#12151B; --mark:#D5D9DF; }
+    body[data-mode="light"] .icon { --bg-a:#F5F2EA; --bg-b:#ECE8DE; --mark:#26241F; --accent:#B03A2A; }
+    .summary { margin-top:38px; padding:22px; border:1px solid var(--line); border-radius:16px; background:var(--panel); }
+    .summary-head { display:flex; justify-content:space-between; gap:20px; align-items:center; }
+    .summary h2 { margin:0 0 8px; font-size:18px; }
+    #selection { color:var(--muted); font-size:13px; line-height:1.7; }
+    .foot { margin-top:18px; color:var(--faint); font-size:11px; line-height:1.7; }
+    @media (max-width:980px) { .wrap{width:calc(100% - 32px)} .baseline{grid-template-columns:1fr} .options{grid-template-columns:1fr} .product-head{align-items:start;flex-direction:column;gap:8px} .toolbar{position:static} }
+  </style>
+</head>
+<body data-mode="default">
+  <main class="wrap">
+    <div class="eyebrow">MoFamily / Identity Study 01</div>
+    <h1>墨家族 · 图标候选选择板</h1>
+    <p class="lead">沿用墨桥的 96 网格、22% 圆角、7/5 笔画与三态色彩规则。每个产品给出 3 个单一意象，A 为推荐方案；点击卡片即可选择，顶部可切换默认、暗色、亮色预览。</p>
+
+    <div class="toolbar">
+      <div class="modes" aria-label="图标主题预览">
+        <button class="mode active" data-mode="default">默认</button>
+        <button class="mode" data-mode="dark">暗色</button>
+        <button class="mode" data-mode="light">亮色</button>
+      </div>
+      <button class="copy" id="copy">复制选择结果</button>
+    </div>
+
+    <section class="baseline">
+      <div class="baseline-card">
+        <img src="../../../../../1_java/front/2_my_project/MoBridge/brand/mobridge/icon-default.svg" alt="墨桥现有图标">
+        <div><h2>墨桥 · 已确定</h2><p>双拱桥 + 数据流三点<br>冷调通路identity，保持不变。</p></div>
+      </div>
+      <div class="baseline-card">
+        <img src="../../../../../1_java/back/0_study/ai/jzWorkBuddy/ai-coding-tool-ts/docs/brand/moforge/icon-default.svg" alt="墨坊现有图标">
+        <div><h2>墨坊 · 已确定</h2><p>墨滴 + 方印孔<br>暖调造器identity，保持不变。</p></div>
+      </div>
+      <div class="baseline-card note"><b>范围说明</b><br>WorkBuddy 复用墨坊；deepagent 是实验性后端，不单设产品图标。mokernel 作为公共内核提供可选标识，不强制占用应用入口。</div>
+    </section>
+
+    <svg xmlns="http://www.w3.org/2000/svg" style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
+  <symbol id="momemo-a" viewBox="0 0 96 96">
+    <path d="M18 68C28 36 48 24 78 28" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round"/>
+    <circle cx="20" cy="73" r="4.5" fill="currentColor" opacity=".8"/><circle cx="34" cy="68" r="4" fill="currentColor" opacity=".6"/><circle cx="49" cy="60" r="3.5" fill="currentColor" opacity=".4"/><circle cx="76" cy="29" r="4.5" fill="var(--accent,#E8A33D)"/>
+  </symbol>
+  <symbol id="momemo-b" viewBox="0 0 96 96">
+    <path d="M48 24C28 16 18 38 30 50C42 62 62 50 62 38C62 26 44 24 34 36C24 48 34 72 54 76C68 79 78 66 76 52" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="48" cy="48" r="5" fill="var(--accent,#E8A33D)"/>
+  </symbol>
+  <symbol id="momemo-c" viewBox="0 0 96 96">
+    <path d="M22 28H46V72H22ZM50 28H74V72H50Z" fill="none" stroke="currentColor" stroke-width="5" stroke-linejoin="round"/>
+    <path d="M48 25V75" stroke="currentColor" stroke-width="5" stroke-linecap="round"/>
+    <path d="M60 28V43L66 39L72 43V28" fill="none" stroke="var(--accent,#E8A33D)" stroke-width="4" stroke-linejoin="round"/>
+    <circle cx="34" cy="49" r="4" fill="currentColor" opacity=".65"/>
+  </symbol>
+
+  <symbol id="mohub-a" viewBox="0 0 96 96">
+    <circle cx="48" cy="45" r="11" fill="none" stroke="currentColor" stroke-width="7"/>
+    <path d="M48 34V22M38 51L27 63M58 51L69 63" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round"/>
+    <circle cx="48" cy="19" r="4.5" fill="currentColor" opacity=".85"/><circle cx="24" cy="67" r="4.5" fill="currentColor" opacity=".65"/><circle cx="72" cy="67" r="4.5" fill="currentColor" opacity=".65"/><circle cx="48" cy="45" r="4" fill="var(--accent,#E8A33D)"/>
+  </symbol>
+  <symbol id="mohub-b" viewBox="0 0 96 96">
+    <path d="M48 18L78 48L48 78L18 48Z" fill="none" stroke="currentColor" stroke-width="5" stroke-linejoin="round"/>
+    <path d="M55 27L41 51H55L41 69L69 43H53L62 27Z" fill="var(--accent,#E8A33D)" stroke="var(--accent,#E8A33D)" stroke-width="2" stroke-linejoin="round"/>
+    <circle cx="48" cy="18" r="3.5" fill="currentColor"/><circle cx="78" cy="48" r="3.5" fill="currentColor"/><circle cx="48" cy="78" r="3.5" fill="currentColor"/><circle cx="18" cy="48" r="3.5" fill="currentColor"/>
+  </symbol>
+  <symbol id="mohub-c" viewBox="0 0 96 96">
+    <circle cx="48" cy="48" r="6" fill="var(--accent,#E8A33D)"/>
+    <path d="M48 23A25 25 0 0 1 73 48M73 48A25 25 0 0 1 48 73M48 73A25 25 0 0 1 23 48" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round"/>
+    <path d="M48 35V22M61 55L73 48M35 55L23 48" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" opacity=".65"/>
+    <circle cx="48" cy="20" r="3.5" fill="currentColor"/><circle cx="75" cy="48" r="3.5" fill="currentColor"/><circle cx="48" cy="76" r="3.5" fill="currentColor"/><circle cx="21" cy="48" r="3.5" fill="currentColor"/>
+  </symbol>
+
+  <symbol id="mokb-a" viewBox="0 0 96 96">
+    <path d="M48 19L75 39V62L48 80L21 62V39Z" fill="none" stroke="currentColor" stroke-width="7" stroke-linejoin="round"/>
+    <path d="M48 34L61 43V57L48 66L35 57V43Z" fill="none" stroke="currentColor" stroke-width="5" stroke-linejoin="round"/>
+    <circle cx="48" cy="47" r="4" fill="var(--accent,#E8A33D)"/>
+  </symbol>
+  <symbol id="mokb-b" viewBox="0 0 96 96">
+    <path d="M20 43Q34 35 48 45Q62 35 76 43V72Q62 64 48 74Q34 64 20 72Z" fill="none" stroke="currentColor" stroke-width="5" stroke-linejoin="round"/>
+    <path d="M48 45V74" stroke="currentColor" stroke-width="5"/>
+    <path d="M34 31L48 23L62 31M34 31V40M62 31V40" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="34" cy="31" r="4" fill="var(--accent,#E8A33D)"/><circle cx="48" cy="23" r="4" fill="currentColor"/><circle cx="62" cy="31" r="4" fill="var(--accent,#E8A33D)"/>
+  </symbol>
+  <symbol id="mokb-c" viewBox="0 0 96 96">
+    <path d="M18 42H78C74 68 64 78 48 78C32 78 22 68 18 42Z" fill="none" stroke="currentColor" stroke-width="7" stroke-linejoin="round"/>
+    <path d="M30 55H66" stroke="currentColor" stroke-width="5" stroke-linecap="round" opacity=".7"/>
+    <path d="M48 19C44 27 38 32 38 38A10 10 0 0 0 58 38C58 32 52 27 48 19Z" fill="var(--accent,#E8A33D)"/>
+  </symbol>
+
+  <symbol id="molens-a" viewBox="0 0 96 96">
+    <circle cx="30" cy="50" r="15" fill="none" stroke="currentColor" stroke-width="7"/><circle cx="66" cy="50" r="15" fill="none" stroke="currentColor" stroke-width="7"/>
+    <path d="M45 49H51M15 47L8 42M81 47L88 42" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round"/>
+    <circle cx="24" cy="44" r="3.5" fill="var(--accent,#E8A33D)"/>
+  </symbol>
+  <symbol id="molens-b" viewBox="0 0 96 96">
+    <path d="M14 50Q48 18 82 50Q48 82 14 50Z" fill="none" stroke="currentColor" stroke-width="7" stroke-linejoin="round"/>
+    <circle cx="48" cy="50" r="11" fill="none" stroke="currentColor" stroke-width="5"/><circle cx="48" cy="50" r="4.5" fill="var(--accent,#E8A33D)"/>
+    <path d="M20 28V20H28M68 20H76V28M20 72V80H28M68 80H76V72" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" opacity=".65"/>
+  </symbol>
+  <symbol id="molens-c" viewBox="0 0 96 96">
+    <circle cx="42" cy="48" r="24" fill="none" stroke="currentColor" stroke-width="7"/>
+    <path d="M24 50H34L39 40L45 60L51 46H64" fill="none" stroke="var(--accent,#E8A33D)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="73" cy="25" r="5" fill="currentColor" opacity=".8"/>
+  </symbol>
+
+  <symbol id="mochannel-a" viewBox="0 0 96 96">
+    <circle cx="48" cy="22" r="6" fill="var(--accent,#E8A33D)"/>
+    <path d="M48 29V45M48 45L25 64M48 45L71 64M48 45V73" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="23" cy="67" r="5" fill="currentColor"/><circle cx="73" cy="67" r="5" fill="currentColor"/><circle cx="48" cy="77" r="5" fill="currentColor"/>
+  </symbol>
+  <symbol id="mochannel-b" viewBox="0 0 96 96">
+    <path d="M23 23C61 23 17 49 49 49C81 49 37 73 73 73" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round"/>
+    <path d="M38 23C76 23 32 49 64 49C88 49 61 61 77 67" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" opacity=".5"/>
+    <circle cx="24" cy="24" r="5" fill="var(--accent,#E8A33D)"/><circle cx="49" cy="49" r="5" fill="var(--accent,#E8A33D)"/><circle cx="72" cy="72" r="5" fill="var(--accent,#E8A33D)"/>
+  </symbol>
+  <symbol id="mochannel-c" viewBox="0 0 96 96">
+    <path d="M20 25H76L62 46V72H34V46Z" fill="none" stroke="currentColor" stroke-width="7" stroke-linejoin="round"/>
+    <path d="M48 34C45 40 41 44 41 48A7 7 0 0 0 55 48C55 44 51 40 48 34Z" fill="var(--accent,#E8A33D)"/>
+    <path d="M42 63H54" stroke="currentColor" stroke-width="4" stroke-linecap="round" opacity=".7"/>
+  </symbol>
+
+  <symbol id="mokernel-a" viewBox="0 0 96 96">
+    <path d="M48 17L79 48L48 79L17 48Z" fill="none" stroke="currentColor" stroke-width="5" stroke-linejoin="round"/>
+    <path d="M48 29L67 48L48 67L29 48Z" fill="none" stroke="currentColor" stroke-width="5" stroke-linejoin="round" opacity=".65"/>
+    <rect x="40" y="40" width="16" height="16" rx="3" fill="var(--accent,#E8A33D)"/>
+  </symbol>
+  <symbol id="mokernel-b" viewBox="0 0 96 96">
+    <path d="M23 23H46V46H23ZM50 23H73V46H50ZM23 50H46V73H23ZM50 50H73V73H50Z" fill="none" stroke="currentColor" stroke-width="5" stroke-linejoin="round"/>
+    <rect x="38" y="38" width="20" height="20" rx="4" fill="var(--accent,#E8A33D)"/>
+    <path d="M30 30H39M57 30H66M30 66H39M57 66H66" stroke="currentColor" stroke-width="4" stroke-linecap="round" opacity=".6"/>
+  </symbol>
+  <symbol id="mokernel-c" viewBox="0 0 96 96">
+    <rect x="34" y="27" width="28" height="28" rx="5" fill="none" stroke="currentColor" stroke-width="6"/><circle cx="48" cy="41" r="5" fill="var(--accent,#E8A33D)"/>
+    <path d="M48 55V65M28 65H68M24 65V77H72V65" fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="28" cy="65" r="3.5" fill="currentColor"/><circle cx="68" cy="65" r="3.5" fill="currentColor"/>
+  </symbol>
+</svg>
+</svg><div id="products"></div>
+
+    <section class="summary">
+      <div class="summary-head"><div><h2>当前选择</h2><div id="selection">尚未选择，默认推荐全部 A。</div></div><button class="copy" id="reset">恢复推荐</button></div>
+      <div class="foot">交付时将为每个产品拆出 icon-default / icon-dark / icon-light、mark-day / mark-night 与托盘日/夜/模板 SVG；此页只用于选型，不改动任何产品代码。</div>
+    </section>
+  </main>
+
+  <script>
+    const products = [
+      { key:'momemo', name:'墨忆', en:'MoMemo', desc:'家族记忆总线 · 记忆中枢', options:[
+        ['A','留痕','墨迹轨迹 + 渐隐足迹；延续现有标记，强调记忆的形成与回溯。'],
+        ['B','墨结','交织墨环 + 金色结点；强调记忆连接、关联与提取。'],
+        ['C','典藏','双页典藏 + 朱色书签；强调归档、整理与长期保存。']
+      ]},
+      { key:'mohub', name:'墨枢', en:'MoHub', desc:'多 Agent 调度驾驶舱', options:[
+        ['A','枢纽','中心核 + 三个分支节点；强调统一调度与任务分发。'],
+        ['B','令行','菱形令鉴 + 闪电箭头；强调指令、执行与驾驶舱控制感。'],
+        ['C','雷达','同心扫描弧 + 方位节点；强调多 Agent 态势感知。']
+      ]},
+      { key:'mokb', name:'墨库', en:'MoKB', desc:'知识图谱 · 文档分片 · 语义问答', options:[
+        ['A','墨晶','层叠知识晶体 + 核心点；由现有菱形标记升级，简洁且稳定。'],
+        ['B','知页','书页 + 知识节点；同时表达文档、分片与关联图谱。'],
+        ['C','墨池','墨池 + 水滴；强调知识汇聚、沉淀与持续积累。']
+      ]},
+      { key:'molens', name:'墨镜', en:'MoLens', desc:'调用审计 · Token 与性能可观测性', options:[
+        ['A','明镜','双镜片 + 高光点；延续现有眼镜意象，识别最直接。'],
+        ['B','洞观','眼睛 + 焦点环；强调审计、洞察与异常定位。'],
+        ['C','脉象','镜片 + 脉冲波形；强调调用链、延迟与性能监控。']
+      ]},
+      { key:'mochannel', name:'墨渠', en:'MoChannel', desc:'内容甄别 · 验证 · 成文 · 沉淀', options:[
+        ['A','分流','一滴源头 + 三条渠路；表达内容甄别后流向不同沉淀目标。'],
+        ['B','引水','双股流线 + 金色水滴；动感强，强调引导、流动与传播。'],
+        ['C','沉淀','渠道入口 + 水滴 + 汇聚底仓；强调验证后成文并沉淀。']
+      ]},
+      { key:'mokernel', name:'mokernel', en:'Public Kernel', desc:'家族公共地基 · 可选技术标识', options:[
+        ['A','内核','三层菱形 + 实心核心；强调稳定内核与公共能力。'],
+        ['B','榫卯','四块咬合模块 + 连接核；强调模块组合与工程复用。'],
+        ['C','基石','核心模块 + 基础承台；强调所有产品共同依赖的地基。']
+      ]}
+    ];
+    const selected = Object.fromEntries(products.map(p => [p.key,'A']));
+    const root = document.getElementById('products');
+    for (const p of products) {
+      const section = document.createElement('section');
+      section.className = 'product';
+      section.innerHTML = `<div class="product-head"><div><div class="product-title"><h2>${p.name}</h2><span>${p.en}</span></div><div class="product-desc">${p.desc}</div></div><div class="swatches p-${p.key}"><i style="background:var(--bg-a)"></i><i style="background:var(--bg-b)"></i><i style="background:var(--mark)"></i><i style="background:var(--accent)"></i></div></div><div class="options"></div>`;
+      const options = section.querySelector('.options');
+      for (const [letter,title,reason] of p.options) {
+        const card = document.createElement('button');
+        card.className = 'option' + (letter === 'A' ? ' selected' : '');
+        card.dataset.product = p.key; card.dataset.option = letter;
+        card.innerHTML = `<div class="option-top"><span class="badge">${letter === 'A' ? '推荐' : '候选 ' + letter}</span><span class="pick">✓</span></div><div class="icon-stage"><svg class="icon p-${p.key}" viewBox="0 0 96 96" aria-hidden="true"><use href="#${p.key}-${letter.toLowerCase()}"/></svg><div class="mini-stack"><svg class="p-${p.key}" viewBox="0 0 96 96"><use href="#${p.key}-${letter.toLowerCase()}"/></svg><span>40</span><svg class="small p-${p.key}" viewBox="0 0 96 96"><use href="#${p.key}-${letter.toLowerCase()}"/></svg><span>24</span></div></div><h3>${letter} · ${title}</h3><p>${reason}</p>`;
+        card.addEventListener('click', () => { selected[p.key] = letter; options.querySelectorAll('.option').forEach(el => el.classList.toggle('selected', el === card)); updateSummary(); });
+        options.appendChild(card);
+      }
+      root.appendChild(section);
+    }
+    function selectionText() { return products.map(p => `${p.name} ${selected[p.key]}`).join(' · '); }
+    function updateSummary() { document.getElementById('selection').textContent = selectionText(); }
+    document.querySelectorAll('.mode').forEach(btn => btn.addEventListener('click', () => { document.body.dataset.mode = btn.dataset.mode; document.querySelectorAll('.mode').forEach(el => el.classList.toggle('active', el === btn)); }));
+    document.getElementById('reset').addEventListener('click', () => { for (const p of products) { selected[p.key] = 'A'; const first = root.querySelector(`[data-product="${p.key}"][data-option="A"]`); first.closest('.options').querySelectorAll('.option').forEach(el => el.classList.toggle('selected', el === first)); } updateSummary(); });
+    document.getElementById('copy').addEventListener('click', async e => { try { await navigator.clipboard.writeText(selectionText()); e.target.textContent = '已复制'; setTimeout(() => e.target.textContent = '复制选择结果', 1400); } catch { document.getElementById('selection').textContent = selectionText(); } });
+    updateSummary();
+  </script>
+</body>
+</html>

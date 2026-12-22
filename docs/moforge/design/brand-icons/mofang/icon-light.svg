@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
+  <!-- 墨坊 · 亮色形态（浅色文档 / 日间场景）：宣纸底 + 浓墨滴 + 朱红印孔 -->
+  <rect width="96" height="96" rx="21.6" fill="#F5F2EA" stroke="rgba(38,36,31,.18)" stroke-width="1"/>
+  <path d="M48 18 C42 32 24 46 24 63 C24 77 34 86 48 86 C62 86 72 77 72 63 C72 46 54 32 48 18 Z" fill="#26241F"/>
+  <rect x="40" y="57" width="16" height="15" fill="#B03A2A"/>
+</svg>

@@ -1,0 +1,767 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>墨库 V19 单页工作台 · 交互稿 v3</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: 'Segoe UI', 'Microsoft YaHei', sans-serif; background: #f2f3f5; color: #222; font-size: 13px; }
+  .mono { font-family: Consolas, monospace; font-size: 11px; color: #666; }
+  .hidden { display: none !important; }
+
+  .topbar { height: 48px; background: #fff; border-bottom: 1px solid #e5e6ea; display: flex; align-items: center; gap: 14px; padding: 0 16px; }
+  .brand { font-weight: 700; font-size: 15px; }
+  .brand small { color: #999; font-weight: 400; margin-left: 6px; }
+  .top-tip { color: #2563eb; font-size: 12px; background: #eef3fe; border-radius: 999px; padding: 4px 12px; }
+
+  .layout { display: grid; grid-template-columns: 288px 1fr auto; gap: 10px; padding: 10px; height: calc(100vh - 48px); transition: grid-template-columns .18s ease; }
+  .layout.folded { grid-template-columns: 44px 1fr auto; }
+  .col-left, .col-center, .col-right { background: #fff; border: 1px solid #e5e6ea; border-radius: 10px; overflow: auto; }
+  .col-left { padding: 10px; display: flex; flex-direction: column; }
+  .layout.folded .col-left { padding: 6px; align-items: center; }
+  .col-center { display: flex; flex-direction: column; overflow: hidden; }
+  .col-right { width: 0; overflow: hidden; transition: width .18s ease; flex-shrink: 0; }
+  .col-right.open { width: 330px; padding: 10px; }
+  .col-right .inner { width: 306px; }
+
+  .fold-btn { border: 1px solid #d8dbe2; background: #fff; border-radius: 6px; width: 100%; padding: 4px; font-size: 12px; cursor: pointer; color: #666; margin-bottom: 8px; }
+  .fold-btn:hover { background: #f2f3f6; }
+  .layout.folded .fold-btn { width: 32px; height: 32px; padding: 0; margin: 0 0 8px; font-size: 13px; }
+  .fold-rail { display: none; flex-direction: column; gap: 6px; }
+  .layout.folded .fold-rail { display: flex; }
+  .fold-rail button { width: 32px; height: 32px; border: 1px solid #d8dbe2; border-radius: 8px; background: #fff; cursor: pointer; font-size: 14px; }
+  .fold-rail button:hover { background: #eef3fe; border-color: #2563eb; }
+  .left-content { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  .layout.folded .left-content { display: none; }
+  .left-scroll { flex: 1; overflow: auto; min-height: 0; }
+
+  .panel-title { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: #888; margin: 4px 0 8px; }
+  .panel-title b { color: #333; font-size: 13px; }
+  .sec-toggle { border: 0; background: transparent; cursor: pointer; color: #999; font-size: 11px; }
+  .btn { border: 1px solid #d8dbe2; background: #fff; border-radius: 6px; padding: 3px 10px; font-size: 12px; cursor: pointer; }
+  .btn:hover { background: #f2f3f6; }
+  .btn.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+  .btn.primary:hover { background: #1d4fd8; }
+  .btn.tiny { padding: 1px 7px; font-size: 11px; border-radius: 5px; }
+  .btn.danger { color: #c0392b; border-color: #ecc8c5; }
+  .btn.danger:hover { background: #fdf0ef; }
+
+  /* ── 数据源卡片 ── */
+  .src-card { border: 1px solid #e8e9ec; border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; }
+  .src-card.off { opacity: .55; }
+  .src-row1 { display: flex; align-items: center; gap: 8px; }
+  .src-name { font-weight: 600; }
+  .tag { font-size: 10px; border-radius: 999px; padding: 1px 8px; background: #eef1f5; color: #667; flex-shrink: 0; }
+  .tag.dir { background: #e8f1ff; color: #2563eb; }
+  .tag.file { background: #fff4e6; color: #b26a00; }
+  .switch { margin-left: auto; width: 30px; height: 16px; border-radius: 999px; background: #cdd2da; position: relative; cursor: pointer; flex-shrink: 0; }
+  .switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: #fff; transition: left .15s; }
+  .switch.on { background: #18a058; }
+  .switch.on::after { left: 16px; }
+  .src-path { margin: 5px 0 2px; word-break: break-all; color: #555; }
+  .lock { font-size: 10px; color: #999; cursor: help; }
+  .src-meta { display: flex; gap: 10px; color: #888; font-size: 11px; flex-wrap: wrap; }
+  .src-acts { display: flex; gap: 6px; margin-top: 7px; flex-wrap: wrap; }
+  .btn.browse { color: #2563eb; border-color: #b9d0f7; }
+  .btn.browse:hover { background: #eef3fe; }
+  .src-tree { margin-top: 8px; border-top: 1px dashed #e5e6ea; padding-top: 6px; font-size: 12px; }
+  .src-tree .node { padding: 3px 6px; border-radius: 5px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .src-tree .node:hover { background: #f2f3f6; }
+  .src-tree .node.doc { color: #2563eb; padding-left: 24px; }
+  .src-tree .node.sub { padding-left: 24px; }
+  .src-tree .node.doc2 { color: #2563eb; padding-left: 40px; }
+  .hint { color: #999; font-size: 11px; line-height: 1.7; margin: 8px 0 14px; }
+
+  /* ── 操作历史 ── */
+  .op-log { list-style: none; }
+  .op-item { border-bottom: 1px dashed #eee; padding: 4px 0; }
+  .op-row { display: flex; gap: 8px; align-items: baseline; font-size: 12px; cursor: default; }
+  .op-item.expandable .op-row { cursor: pointer; }
+  .op-item.expandable .op-row:hover .op-text { color: #2563eb; }
+  .op-kind { flex-shrink: 0; font-size: 10px; border-radius: 4px; padding: 1px 6px; }
+  .k-scan { background: #e8f1ff; color: #2563eb; }
+  .k-search { background: #f0eaff; color: #6b46c1; }
+  .k-src { background: #e6f7ef; color: #0f9d58; }
+  .op-time { color: #aaa; font-size: 10px; flex-shrink: 0; margin-left: auto; }
+  .op-caret { color: #bbb; font-size: 10px; flex-shrink: 0; }
+  .op-events { display: none; margin: 6px 0 4px 4px; border-left: 2px solid #e8e9ec; padding-left: 8px; }
+  .op-item.open .op-events { display: block; }
+  .op-ev { display: flex; gap: 6px; align-items: baseline; font-size: 11px; padding: 2px 0; }
+  .ev-badge { font-size: 9px; border-radius: 3px; padding: 0 5px; flex-shrink: 0; }
+  .b-created { background: #eef8f1; color: #1a7a42; }
+  .b-updated { background: #fdf6e6; color: #b26a00; }
+  .b-removed { background: #fdeaea; color: #c0392b; }
+
+  /* ── 中间：知识探索区 ── */
+  .explore-top { display: flex; gap: 8px; padding: 10px 12px; border-bottom: 1px solid #eee; align-items: center; }
+  .explore-top input { flex: 1; border: 1px solid #d8dbe2; border-radius: 6px; padding: 6px 10px; font-size: 13px; }
+  .seg { display: flex; border: 1px solid #d8dbe2; border-radius: 6px; overflow: hidden; flex-shrink: 0; }
+  .seg button { border: 0; background: transparent; padding: 5px 14px; font-size: 12px; color: #666; cursor: pointer; }
+  .seg button.active { background: #ececf0; color: #111; font-weight: 600; }
+  .explore-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .tab-body { flex: 1; overflow: auto; padding: 12px 14px; min-height: 0; }
+  #view-graph { flex: 1; display: flex; flex-direction: column; padding: 12px 14px; min-height: 0; }
+  .mode-note { font-size: 11px; color: #2563eb; background: #eef3fe; border-radius: 6px; padding: 4px 10px; display: inline-block; margin-bottom: 10px; }
+
+  .ov-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 12px; }
+  .stat { border: 1px solid #e8e9ec; border-radius: 8px; padding: 10px 12px; }
+  .stat .n { font-size: 20px; font-weight: 700; }
+  .stat .k { color: #999; font-size: 11px; }
+  .three-col { display: grid; grid-template-columns: 1fr 1fr 1.2fr; gap: 10px; }
+  .card { border: 1px solid #e8e9ec; border-radius: 8px; padding: 10px 12px; }
+  .card h4 { font-size: 12px; color: #888; margin-bottom: 8px; font-weight: 600; }
+  .mini-row { display: flex; justify-content: space-between; padding: 4px 0; border-bottom: 1px dashed #f0f0f0; font-size: 12px; cursor: pointer; gap: 8px; }
+  .mini-row:hover { color: #2563eb; }
+  .see-all { color: #2563eb; font-size: 11px; cursor: pointer; margin-top: 6px; display: inline-block; }
+  .doc-ev { font-size: 11px; padding: 3px 0; border-bottom: 1px dashed #f0f0f0; display: flex; gap: 6px; align-items: baseline; }
+
+  .hit-row { border: 1px solid #e8e9ec; border-radius: 8px; padding: 8px 12px; margin-bottom: 8px; cursor: pointer; }
+  .hit-row.active { border-color: #2563eb; background: #f5f8ff; }
+  .hit-row .t { font-weight: 600; margin: 2px 0; }
+  .hit-row .p { color: #999; }
+
+  /* 图谱：画布填满无滚动 */
+  .graph-toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; flex-shrink: 0; }
+  .graph-canvas { border: 1px solid #e8e9ec; border-radius: 8px; background: #fcfcfd; flex: 1; min-height: 0; overflow: hidden; }
+  .graph-canvas svg { width: 100%; height: 100%; display: block; }
+  .node-hit { cursor: pointer; }
+  .node-hit:hover circle { stroke: #2563eb; stroke-width: 2.5; }
+  .node-hit.sel circle { stroke: #d03050; stroke-width: 3; }
+
+  /* 右栏 */
+  .detail-kv { display: grid; grid-template-columns: 64px 1fr; gap: 4px 8px; font-size: 12px; margin-bottom: 10px; }
+  .detail-kv .k { color: #999; }
+  .edge-list { list-style: none; }
+  .edge-list li { display: flex; align-items: center; gap: 8px; padding: 6px 4px; border-bottom: 1px dashed #eee; font-size: 12px; cursor: pointer; }
+  .edge-list li:hover { background: #f7f8fa; }
+  .edge-kind { font-size: 10px; border-radius: 4px; padding: 1px 6px; flex-shrink: 0; }
+  .ek-ref { background: #e8f1ff; color: #2563eb; }
+  .ek-bel { background: #f0f1f4; color: #888; }
+  .ek-sup { background: #fdeaea; color: #c0392b; }
+
+  /* 底部抽屉（两档高度：46% ⇄ 82%） */
+  .bottom-drawer { border-top: 1px solid #e5e6ea; background: #fafbfc; flex-shrink: 0; max-height: 46%; height: 46%; display: flex; flex-direction: column; transition: max-height .2s ease, height .2s ease; }
+  .bottom-drawer.big { max-height: 82%; height: 82%; }
+  .bd-head { display: flex; align-items: center; gap: 10px; padding: 6px 14px; cursor: pointer; font-size: 12px; color: #666; }
+  .bd-head b { color: #333; }
+  .bd-tools { margin-left: auto; display: flex; gap: 6px; }
+  .bd-body { display: none; padding: 0 14px 12px; overflow: auto; flex: 1; min-height: 0; }
+  .bottom-drawer.open .bd-body { display: block; }
+
+  /* 源过滤（检索） */
+  .src-filter { display: flex; gap: 6px; padding: 8px 12px 0; flex-wrap: wrap; align-items: center; }
+
+  /* 页内 toast（系统通知的页内形态） */
+  .toast-wrap { position: fixed; top: 56px; right: 16px; z-index: 60; display: flex; flex-direction: column; gap: 8px; }
+  .toast { background: #fff; border: 1px solid #e5e6ea; border-left: 3px solid #18a058; border-radius: 8px; padding: 10px 14px; box-shadow: 0 6px 24px rgba(0,0,0,.12); font-size: 12px; min-width: 250px; max-width: 340px; animation: slideIn .2s ease; }
+  .toast.warn { border-left-color: #b26a00; }
+  .toast b { display: block; margin-bottom: 2px; }
+  .toast p { color: #888; font-size: 11px; line-height: 1.6; }
+  @keyframes slideIn { from { transform: translateX(24px); opacity: 0; } to { transform: none; opacity: 1; } }
+  .chunk-detail { background: #fff; border: 1px solid #e8e9ec; border-radius: 8px; padding: 10px 12px; font-size: 12px; }
+  .tl-group { font-size: 12px; color: #888; font-weight: 700; margin: 10px 0 6px; }
+  .ev-row { border: 1px solid #eef0f3; border-radius: 8px; padding: 6px 10px; margin-bottom: 6px; cursor: pointer; background: #fff; }
+  .ev-row:hover { border-color: #d8dbe2; }
+  .ev-head { display: flex; gap: 8px; align-items: baseline; }
+  .ev-doc { color: #2563eb; }
+  .ev-sum { color: #555; font-size: 12px; }
+  .ev-detail { margin-top: 8px; border-top: 1px dashed #e5e6ea; padding-top: 8px; display: none; }
+  .ev-row.open .ev-detail { display: block; }
+  .diff-old, .diff-new { border-radius: 6px; padding: 6px 10px; font-size: 11px; white-space: pre-wrap; margin: 4px 0; }
+  .diff-old { background: #fdf0ef; color: #a33; }
+  .diff-new { background: #eef8f1; color: #1a7a42; }
+  .load-more { text-align: center; color: #2563eb; font-size: 12px; cursor: pointer; padding: 10px; }
+
+  /* 抽屉与弹窗 */
+  .mask { position: fixed; inset: 0; background: rgba(0,0,0,.28); display: none; z-index: 50; }
+  .mask.show { display: block; }
+  .add-drawer { position: fixed; top: 0; left: 0; bottom: 0; width: 430px; background: #fff; box-shadow: 6px 0 24px rgba(0,0,0,.12); z-index: 51; padding: 16px; transform: translateX(-105%); transition: transform .2s ease; overflow: auto; }
+  .add-drawer.show { transform: none; }
+  .add-drawer h3 { font-size: 15px; margin-bottom: 4px; }
+  .fld { margin: 12px 0; }
+  .fld label { display: block; font-size: 12px; color: #666; margin-bottom: 4px; }
+  .fld input[type=text], .fld select { width: 100%; border: 1px solid #d8dbe2; border-radius: 6px; padding: 6px 10px; font-size: 13px; }
+  .fld input[readonly] { background: #f4f5f7; color: #888; }
+  .fld-row { display: flex; gap: 10px; }
+  .fld-row .fld { flex: 1; }
+  .drawer-tip { background: #f4f6f9; border-radius: 6px; padding: 8px 10px; font-size: 11px; color: #777; line-height: 1.7; margin: 10px 0; }
+  .drawer-foot { display: flex; gap: 10px; margin-top: 16px; flex-wrap: wrap; }
+  .repair-link { color: #b26a00; font-size: 11px; cursor: pointer; text-decoration: underline; }
+
+  /* 行式忽略规则 */
+  .rule-rows { display: flex; flex-direction: column; gap: 6px; }
+  .rule-row { display: flex; gap: 6px; }
+  .rule-row input { flex: 1; border: 1px solid #d8dbe2; border-radius: 6px; padding: 5px 10px; font-size: 12px; }
+  .rule-row .del { border: 1px solid #e0c9c7; background: #fff; color: #c0392b; border-radius: 6px; width: 28px; cursor: pointer; }
+  .add-line { color: #2563eb; font-size: 12px; cursor: pointer; margin-top: 6px; display: inline-block; }
+
+  /* 格式标签（可增删） */
+  .ext-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .ext-chip { display: inline-flex; align-items: center; gap: 5px; background: #eef1f5; border-radius: 999px; padding: 3px 6px 3px 10px; font-size: 12px; font-family: Consolas, monospace; }
+  .ext-chip .x { cursor: pointer; color: #999; width: 14px; height: 14px; border-radius: 50%; background: #dde1e8; display: inline-flex; align-items: center; justify-content: center; font-size: 10px; }
+  .ext-chip .x:hover { background: #c9cdd6; color: #c0392b; }
+  .ext-add { border: 1px dashed #b9c2d0; border-radius: 999px; padding: 3px 12px; font-size: 12px; color: #667; cursor: pointer; background: #fff; }
+  .ext-add:hover { border-color: #2563eb; color: #2563eb; }
+
+  /* 策略矩阵 */
+  .strategy-grid { display: grid; grid-template-columns: 96px 1fr; gap: 4px 10px; font-size: 11px; background: #f8f9fb; border-radius: 8px; padding: 10px 12px; margin-top: 6px; }
+  .strategy-grid .f { font-family: Consolas, monospace; color: #2563eb; }
+  .strategy-grid .d { color: #666; line-height: 1.6; }
+
+  .modal { position: fixed; z-index: 52; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 380px; background: #fff; border-radius: 10px; box-shadow: 0 12px 40px rgba(0,0,0,.2); padding: 16px; display: none; }
+  .modal.show { display: block; }
+  .modal h3 { font-size: 14px; margin-bottom: 8px; }
+  .opt { display: flex; gap: 8px; align-items: flex-start; border: 1px solid #e8e9ec; border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; cursor: pointer; font-size: 12px; }
+  .opt.sel { border-color: #2563eb; background: #f5f8ff; }
+  .opt b { display: block; margin-bottom: 2px; }
+  .opt p { color: #888; font-size: 11px; line-height: 1.6; }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <span class="brand">✦ 墨库 <small>MoKB · 单页工作台 v3</small></span>
+  <span class="top-tip">v3：分片配置专业化（字符长度/重叠/按格式匹配切分器）· 图谱画布无滚动 · 左栏可折叠 · 时间线显式入口（概览「最近变更」卡）</span>
+</div>
+
+<div class="layout" id="layout">
+  <!-- ══════ 左栏（可整体折叠） ══════ -->
+  <aside class="col-left">
+    <button class="fold-btn" onclick="foldLeft()" title="收起左栏，给中间区让位">◂ 收起</button>
+    <div class="fold-rail">
+      <button title="展开数据源" onclick="unfoldLeft('sources')">🗄</button>
+      <button title="展开操作与变更历史" onclick="unfoldLeft('history')">🕘</button>
+      <button title="展开左栏" onclick="unfoldLeft()">▸</button>
+    </div>
+    <div class="left-content">
+      <div class="left-scroll">
+        <!-- 数据源（区块可折叠） -->
+        <div id="sec-sources">
+          <div class="panel-title">
+            <b>数据源（2）</b>
+            <span style="display:flex;gap:8px;align-items:center">
+              <button class="btn primary tiny" onclick="openAdd()">＋ 添加源</button>
+              <button class="sec-toggle" onclick="toggleSec('sec-sources-body', this)">收起 ▴</button>
+            </span>
+          </div>
+          <div id="sec-sources-body">
+            <div class="src-card">
+              <div class="src-row1">
+                <span class="tag dir">目录</span>
+                <span class="src-name">家族文档库</span>
+                <span class="switch on" onclick="this.classList.toggle('on')"></span>
+              </div>
+              <div class="src-path mono"><span class="lock" title="路径建源后锁定——换目录 = 删除重建（可保留数据）">🔒</span> G:\15_mofamily\docs</div>
+              <div class="src-meta"><span>244 文档</span><span>3912 片</span><span>上次：+2 / 更新 1 / 移除 0</span></div>
+              <div class="src-acts">
+                <button class="btn tiny primary" title="增量更新：没变跳过 / 变了 updated / 删了 removed——不是删除重建" onclick="toastScan('家族文档库')">增量扫描</button>
+                <button class="btn tiny browse" onclick="toggleTree(this)">浏览文件 ▾</button>
+                <button class="btn tiny" onclick="openAdd()">编辑</button>
+                <button class="btn tiny danger" onclick="openDelete()">删除</button>
+              </div>
+              <div class="src-tree hidden">
+                <div class="node" onclick="pickDoc('workbuddy')">▾ workbuddy</div>
+                <div class="node doc2" onclick="pickDoc('workbuddy/dev/index.md')">📄 dev/index.md <span class="mono">2 片</span></div>
+                <div class="node doc2" onclick="pickDoc('workbuddy/dev/问题排查')">📁 dev/问题排查 (5)</div>
+                <div class="node" onclick="pickDoc('mokb')">▾ mokb</div>
+                <div class="node doc2" onclick="pickDoc('mokb/dev/开发文档.md')">📄 dev/开发文档.md <span class="mono">9 片</span></div>
+              </div>
+            </div>
+            <div class="src-card">
+              <div class="src-row1">
+                <span class="tag file">单文件</span>
+                <span class="src-name">灵感便签</span>
+                <span class="switch on" onclick="this.classList.toggle('on')"></span>
+              </div>
+              <div class="src-path mono"><span class="lock">🔒</span> D:\notes\ideas.md</div>
+              <div class="src-meta"><span>1 文档</span><span>3 片</span></div>
+              <div class="src-acts">
+                <button class="btn tiny primary" onclick="toastScan('灵感便签')">增量扫描</button>
+                <button class="btn tiny" onclick="pickDoc('ideas.md')">打开</button>
+                <button class="btn tiny" onclick="openAdd()">编辑</button>
+                <button class="btn tiny danger" onclick="openDelete()">删除</button>
+              </div>
+            </div>
+            <p class="hint">扫描 = <b>增量更新</b>（没变跳过 / 变了 updated / 删了 removed），从不删除重建。exe/图片等二进制不入片；txt/md/json 等可读文本按格式匹配切分器。</p>
+          </div>
+        </div>
+
+        <!-- 操作历史（区块可折叠；默认收起只留 2 条） -->
+        <div id="sec-history">
+          <div class="panel-title">
+            <b>操作 · 变更历史</b>
+            <button class="sec-toggle" onclick="toggleSec('sec-history-body', this)">展开 ▾</button>
+          </div>
+          <div id="sec-history-body" class="hidden">
+            <ul class="op-log">
+              <li class="op-item expandable open" onclick="toggleOp(this)">
+                <div class="op-row">
+                  <span class="op-kind k-scan">扫描</span>
+                  <span class="op-text">家族文档库：+2 新增 / 1 更新 / 0 移除</span>
+                  <span class="op-time">13 分钟前</span>
+                  <span class="op-caret">▸</span>
+                </div>
+                <div class="op-events">
+                  <div class="mono" style="font-size:10px;color:#999;margin-bottom:4px">批次 2026-11-23 18:39 · 3 个事件</div>
+                  <div class="op-ev" onclick="event.stopPropagation();openBottom('chunk')">
+                    <span class="ev-badge b-created">created</span><span class="mono">mokb/dev/开发文档.md</span><span style="color:#888">新增分片「V18 整改」</span>
+                  </div>
+                  <div class="op-ev" onclick="event.stopPropagation();openBottom('chunk')">
+                    <span class="ev-badge b-removed">removed</span><span class="mono">mokb/dev/开发文档.md</span><span style="color:#888">分片移除「实现指南 #3」</span>
+                  </div>
+                  <div class="op-ev">
+                    <span class="ev-badge b-updated">updated</span><span class="mono">family/design/蓝图.md</span><span style="color:#888">内容变更「构想 2」</span>
+                  </div>
+                  <div class="see-all" onclick="event.stopPropagation();openBottom('timeline')">打开全局变更流 →</div>
+                </div>
+              </li>
+              <li class="op-item">
+                <div class="op-row">
+                  <span class="op-kind k-search">检索</span>
+                  <span class="op-text">「多格式分片」命中 6 段</span>
+                  <span class="op-time">18 分钟前</span>
+                </div>
+              </li>
+              <li class="op-item">
+                <div class="op-row">
+                  <span class="op-kind k-src">添加源</span>
+                  <span class="op-text">灵感便签（单文件 · 立即扫描）</span>
+                  <span class="op-time">昨天</span>
+                </div>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ══════ 中间：知识探索区 ══════ -->
+  <main class="col-center">
+    <div class="explore-top">
+      <input id="q" placeholder="描述要找的知识，回车检索…" value="">
+      <div class="seg">
+        <button class="active" onclick="segPick(this, 'list')">列表</button>
+        <button onclick="segPick(this, 'graph')">图谱</button>
+      </div>
+      <button class="btn primary" onclick="doSearchDemo()">检索</button>
+    </div>
+    <div class="src-filter">
+      <span class="mono" style="color:#999">源过滤：</span>
+      <span class="chip on" onclick="srcFilterPick(this)">全部</span>
+      <span class="chip" onclick="srcFilterPick(this)">家族文档库</span>
+      <span class="chip" onclick="srcFilterPick(this)">灵感便签</span>
+      <span class="mono" style="color:#bbb">（只影响检索；图谱为全局视图。后端 /api/search 传源子集即可实现）</span>
+    </div>
+
+    <div class="explore-body">
+      <!-- 列表态 -->
+      <div class="tab-body" id="view-list">
+        <div id="ov-default">
+          <div class="mode-note">默认态（未检索）：知识库概览——「最近变更」卡是时间线的显式入口；扫描批次事件流在左栏操作历史展开</div>
+          <div class="ov-grid">
+            <div class="stat"><div class="n">245</div><div class="k">文档</div></div>
+            <div class="stat"><div class="n">3915</div><div class="k">分片</div></div>
+            <div class="stat"><div class="n">2</div><div class="k">数据源</div></div>
+            <div class="stat"><div class="n">16</div><div class="k">关联边</div></div>
+          </div>
+          <div class="three-col">
+            <div class="card">
+              <h4>最近更新文档</h4>
+              <div class="mini-row" onclick="pickDoc('mokb/dev/开发文档.md')"><span>墨库 MoKB 开发文档</span><span class="mono">13 分钟前</span></div>
+              <div class="mini-row" onclick="pickDoc('family/design/蓝图.md')"><span>家族设计 · 蓝图</span><span class="mono">昨天</span></div>
+              <div class="mini-row" onclick="pickDoc('momemo/dev/开发文档.md')"><span>墨忆 · 开发文档</span><span class="mono">2 天前</span></div>
+            </div>
+            <div class="card">
+              <h4>枢纽文档（被引用最多）</h4>
+              <div class="mini-row" onclick="pickDoc('family/design/蓝图.md')"><span>蓝图.md</span><span class="mono">5</span></div>
+              <div class="mini-row" onclick="pickDoc('mofang/design/TECH_DESIGN.md')"><span>TECH_DESIGN.md</span><span class="mono">3</span></div>
+              <div class="mini-row" onclick="pickDoc('mokb/dev/开发文档.md')"><span>开发文档.md</span><span class="mono">2</span></div>
+            </div>
+            <div class="card">
+              <h4>最近变更 <span class="mono" style="font-weight:400">（时间线入口）</span></h4>
+              <div class="doc-ev"><span class="ev-badge b-created">created</span><span class="mono">13 分钟前</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">mokb/dev/开发文档.md「V18 整改」</span></div>
+              <div class="doc-ev"><span class="ev-badge b-removed">removed</span><span class="mono">13 分钟前</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">mokb/dev/开发文档.md「指南 #3」</span></div>
+              <div class="doc-ev"><span class="ev-badge b-updated">updated</span><span class="mono">昨天</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">family/design/蓝图.md「构想 2」</span></div>
+              <div class="doc-ev"><span class="ev-badge b-created">created</span><span class="mono">昨天</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">灵感便签 / ideas.md「分片设想」</span></div>
+              <span class="see-all" onclick="openBottom('timeline')">查看全部变更 →</span>
+            </div>
+          </div>
+        </div>
+        <div id="ov-search" class="hidden">
+          <div class="mode-note">检索态：命中列表 + 右栏详情（内容全文进底部抽屉，右栏放元数据）</div>
+          <div class="hit-row active" onclick="pickDoc('mokb/dev/开发文档.md');openBottom('chunk')">
+            <span class="tag dir">mokb</span><span class="mono">#1</span>
+            <div class="t">V18 多格式切分说明</div>
+            <div class="p mono">家族文档库 / mokb/dev/开发文档.md:4-7</div>
+          </div>
+          <div class="hit-row" onclick="pickDoc('mofang/design/设计文档.md');openBottom('chunk')">
+            <span class="tag dir">mofang</span><span class="mono">#2</span>
+            <div class="t">分片与归档设计</div>
+            <div class="p mono">家族文档库 / mofang/design/设计文档.md:36-38</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 图谱态：画布填满无滚动 -->
+      <div id="view-graph" class="hidden">
+        <div class="mode-note">画布撑满剩余高度——无页面滚动；滚轮缩放 + 拖拽平移在画布内进行</div>
+        <div class="graph-toolbar">
+          <button class="btn tiny">−</button><button class="btn tiny">＋</button><button class="btn tiny">重置</button>
+          <span class="tag">belongs 归属边 · 默认隐藏</span>
+          <span class="mono" style="margin-left:auto">255 节点 · 260 边（引用/演进 16）</span>
+        </div>
+        <div class="graph-canvas">
+          <svg viewBox="0 0 640 320" preserveAspectRatio="xMidYMid meet">
+            <circle cx="120" cy="100" r="66" fill="#f4f5f8" stroke="#e2e5ea" stroke-dasharray="5 4"/>
+            <circle cx="440" cy="95" r="58" fill="#f4f5f8" stroke="#e2e5ea" stroke-dasharray="5 4"/>
+            <circle cx="300" cy="240" r="52" fill="#f4f5f8" stroke="#e2e5ea" stroke-dasharray="5 4"/>
+            <line x1="160" y1="75" x2="410" y2="85" stroke="#a9b2c3" stroke-width="1.2" opacity=".65"/>
+            <line x1="180" y1="130" x2="288" y2="220" stroke="#a9b2c3" stroke-width="1.2" opacity=".65"/>
+            <circle cx="120" cy="100" r="9" fill="#9ca3af"/>
+            <text x="120" y="119" text-anchor="middle" font-size="11" fill="#555">mokb</text>
+            <circle cx="440" cy="95" r="9" fill="#9ca3af"/>
+            <text x="440" y="114" text-anchor="middle" font-size="11" fill="#555">mofang</text>
+            <circle cx="300" cy="240" r="9" fill="#9ca3af"/>
+            <text x="300" y="259" text-anchor="middle" font-size="11" fill="#555">molens</text>
+            <g class="node-hit sel" onclick="pickNode('TECH_DESIGN.md', this)">
+              <circle cx="160" cy="75" r="12" fill="#2563eb"/><circle cx="160" cy="75" r="17" fill="none" stroke="#d03050" stroke-width="2"/>
+              <text x="160" y="94" text-anchor="middle" font-size="10" fill="#333">TECH_DESIGN.md</text>
+            </g>
+            <g class="node-hit" onclick="pickNode('蓝图.md', this)">
+              <circle cx="180" cy="130" r="8" fill="#2563eb"/>
+              <text x="180" y="146" text-anchor="middle" font-size="10" fill="#333">蓝图.md</text>
+            </g>
+            <g class="node-hit" onclick="pickNode('需求文档.md', this)">
+              <circle cx="410" cy="85" r="10" fill="#d97706"/>
+              <text x="410" y="101" text-anchor="middle" font-size="10" fill="#333">需求文档.md</text>
+            </g>
+            <g class="node-hit" onclick="pickNode('设计文档.md', this)">
+              <circle cx="288" cy="220" r="8" fill="#2563eb"/>
+              <text x="288" y="236" text-anchor="middle" font-size="10" fill="#333">设计文档.md</text>
+            </g>
+          </svg>
+        </div>
+      </div>
+    </div>
+
+    <!-- 底部抽屉：双内容（分片原文 / 全局变更流） -->
+    <div class="bottom-drawer" id="bd">
+      <div class="bd-head" onclick="document.getElementById('bd').classList.toggle('open')">
+        <b>▾ 详情抽屉</b><span id="bd-sub">大内容放这：分片原文 / 全局变更流 / 事件 diff——默认收起</span>
+        <span class="bd-tools">
+          <button class="btn tiny" id="bdSize" onclick="toggleBdSize(event)" title="数据多时拉高抽屉">⤢ 放大</button>
+        </span>
+      </div>
+      <div class="bd-body">
+        <!-- 分片原文 -->
+        <div id="bd-chunk" class="chunk-detail">
+          <b>分片原文</b>
+          <p class="mono" style="margin:4px 0">家族文档库 / mokb/dev/开发文档.md · 行 4-7 · id 5dfba5… · hash a894ac…（行号可回溯原文任意上下文）</p>
+          <pre style="white-space:pre-wrap;font-size:12px;background:#fcfcfd;border:1px solid #eee;border-radius:6px;padding:8px 10px">### V18 分屏与多格式整改（2026-11-23，用户反馈五点全接）
+- [x] V18.1 **图谱整改**——belongs 归属边默认隐藏……
+- [x] V18.2 **检索左右分屏**……</pre>
+          <button class="btn tiny" style="margin-top:6px">打开源文件</button>
+          <button class="btn tiny">查看前后文（行 1-12）</button>
+        </div>
+        <!-- 全局变更流 -->
+        <div id="bd-timeline" class="hidden">
+          <div class="tl-group">今天 · 11-23</div>
+          <div class="ev-row" onclick="this.classList.toggle('open')">
+            <div class="ev-head">
+              <span class="mono" style="color:#999;flex-shrink:0">18:39</span>
+              <span class="ev-badge b-created">created</span>
+              <span class="ev-doc mono">mokb/dev/开发文档.md</span>
+              <span class="ev-sum">新增分片「V18 分屏与多格式整改」</span>
+            </div>
+            <div class="ev-detail">
+              <div class="diff-old">（前版：无此分片）</div>
+              <div class="diff-new">### V18 分屏与多格式整改（2026-11-23）
+- [x] V18.1 图谱整改——belongs 归属边默认隐藏……</div>
+            </div>
+          </div>
+          <div class="ev-row" onclick="this.classList.toggle('open')">
+            <div class="ev-head">
+              <span class="mono" style="color:#999;flex-shrink:0">18:39</span>
+              <span class="ev-badge b-removed">removed</span>
+              <span class="ev-doc mono">mokb/dev/开发文档.md</span>
+              <span class="ev-sum">分片移除「实现指南 #3」</span>
+            </div>
+            <div class="ev-detail">
+              <div class="diff-old">3. **git 归因性能**：大仓库 git log 慢……</div>
+              <div class="diff-new">（新版章节已改写）</div>
+            </div>
+          </div>
+          <div class="tl-group">昨天 · 11-22</div>
+          <div class="ev-row" onclick="this.classList.toggle('open')">
+            <div class="ev-head">
+              <span class="mono" style="color:#999;flex-shrink:0">22:53</span>
+              <span class="ev-badge b-updated">updated</span>
+              <span class="ev-doc mono">family/design/蓝图.md</span>
+              <span class="ev-sum">内容变更「构想 2：墨忆 MoMemo」</span>
+            </div>
+            <div class="ev-detail">
+              <div class="diff-old">**形态：按重量形态设计**</div>
+              <div class="diff-new">**形态：按记忆包重量形态设计（轻/标准/重）**</div>
+            </div>
+          </div>
+          <div class="load-more">加载更多（历史事件全在 timeline 表，按批次滚动补齐）</div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- ══════ 右栏（默认隐藏） ══════ -->
+  <aside class="col-right" id="right">
+    <div class="inner">
+      <div class="panel-title"><b id="rt-title">文档详情</b><button class="btn tiny" onclick="closeRight()">×</button></div>
+      <div class="detail-kv">
+        <span class="k">路径</span><span class="mono" id="rt-path">mokb/dev/开发文档.md</span>
+        <span class="k">所属源</span><span>家族文档库</span>
+        <span class="k">分片数</span><span>9 片</span>
+        <span class="k">最近更新</span><span>13 分钟前</span>
+      </div>
+      <div class="card" style="margin-bottom:10px">
+        <h4>该文档变更史</h4>
+        <div class="doc-ev"><span class="ev-badge b-created">created</span><span class="mono">13 分钟前</span><span>「V18 分屏与多格式整改」</span></div>
+        <div class="doc-ev"><span class="ev-badge b-removed">removed</span><span class="mono">13 分钟前</span><span>「实现指南 #3」（章节改写）</span></div>
+        <div class="doc-ev"><span class="ev-badge b-updated">updated</span><span class="mono">昨天</span><span>「测试与验收」</span></div>
+        <span class="see-all" onclick="openBottom('timeline')">查看全部变更 →</span>
+      </div>
+      <div class="card">
+        <h4>关联边（4）——点边看出处</h4>
+        <ul class="edge-list">
+          <li onclick="openBottom('chunk')"><span class="edge-kind ek-ref">references →</span>需求文档.md <span class="mono" style="margin-left:auto">chunk:4fc2…</span></li>
+          <li onclick="openBottom('chunk')"><span class="edge-kind ek-ref">references →</span>开发文档.md <span class="mono" style="margin-left:auto">chunk:7344…</span></li>
+          <li><span class="edge-kind ek-bel">belongs →</span>project:mokb <span class="mono" style="margin-left:auto">directory</span></li>
+          <li onclick="openBottom('chunk')"><span class="edge-kind ek-sup">supersedes →</span>旧需求.md <span class="mono" style="margin-left:auto">frontmatter</span></li>
+        </ul>
+      </div>
+      <button class="btn" style="margin-top:10px" onclick="openBottom('chunk')">查看全部分片 →</button>
+    </div>
+  </aside>
+</div>
+
+<!-- 添加/编辑源 抽屉 v3 -->
+<div class="mask" id="mask" onclick="closeAll()"></div>
+<div class="add-drawer" id="addDrawer">
+  <h3>添加数据源</h3>
+  <p class="mono">首启无源时中间主区显示此引导；保存后自动扫描入库</p>
+  <div class="fld">
+    <label>源名称</label>
+    <input type="text" placeholder="如：家族文档库">
+  </div>
+  <div class="fld-row">
+    <div class="fld">
+      <label>类型</label>
+      <select><option>目录</option><option>单文件</option></select>
+    </div>
+    <div class="fld" style="flex:2">
+      <label>路径（目录或单个可读文本文件）</label>
+      <input type="text" placeholder="G:\docs 或 D:\notes\ideas.md">
+    </div>
+  </div>
+  <div class="fld">
+    <label>忽略规则（一行一条）</label>
+    <div class="rule-rows" id="ruleRows">
+      <div class="rule-row"><input type="text" value=".git"><button class="del" onclick="delRule(this)">×</button></div>
+      <div class="rule-row"><input type="text" value="node_modules"><button class="del" onclick="delRule(this)">×</button></div>
+      <div class="rule-row"><input type="text" value="out"><button class="del" onclick="delRule(this)">×</button></div>
+    </div>
+    <span class="add-line" onclick="addRule()">＋ 添加规则</span>
+  </div>
+  <div class="fld">
+    <label>入片格式（点 × 移除，点＋添加）</label>
+    <div class="ext-chips" id="extChips">
+      <span class="ext-chip">.md<span class="x" style="visibility:hidden">·</span></span>
+      <span class="ext-chip">.txt<span class="x" onclick="this.parentElement.remove()">×</span></span>
+      <span class="ext-chip">.json<span class="x" onclick="this.parentElement.remove()">×</span></span>
+      <span class="ext-chip">.ts<span class="x" onclick="this.parentElement.remove()">×</span></span>
+      <span class="ext-chip">.py<span class="x" onclick="this.parentElement.remove()">×</span></span>
+      <span class="ext-add" onclick="addExt(this)">＋ 添加格式</span>
+    </div>
+    <p class="mono" style="margin-top:5px;color:#999">.md 恒启用不可移除；exe/图片等二进制格式加了也不会入片</p>
+  </div>
+
+  <div class="fld">
+    <label>分片参数（切分器随格式自动匹配）</label>
+    <div class="strategy-grid">
+      <span class="f">.md</span><span class="d">标题结构切分（代码围栏内不切）——「md 标题级别」仅对它生效</span>
+      <span class="f">代码</span><span class="d">代码块切分（函数/类定义边界，启发式）</span>
+      <span class="f">.json/.yaml</span><span class="d">结构节点切分（顶层 key 一片）</span>
+      <span class="f">.txt/其他</span><span class="d">段落切分 + 超长降级</span>
+    </div>
+  </div>
+  <div class="fld-row">
+    <div class="fld"><label>最大片长（字符）</label><input type="text" value="2000"></div>
+    <div class="fld"><label>重叠长度（字符）</label><input type="text" value="200"></div>
+    <div class="fld"><label>最小片长（并入阈值）</label><input type="text" value="100"></div>
+  </div>
+  <div class="fld-row">
+    <div class="fld"><label>md 标题级别（1-6，仅 .md 生效）</label><input type="text" value="6"></div>
+    <div class="fld">
+      <label>分片策略</label>
+      <select><option>规则切分（默认 · 推荐 · 确定性可回溯）</option><option disabled>agent 辅助边界建议（后续版本 · 墨坊 CLI 通道）</option></select>
+    </div>
+  </div>
+  <div class="drawer-tip"><b>语义完整性三重保障</b>：① 切分器沿结构边界（标题/代码块/JSON key/段落）下刀；② 相邻片有重叠长度，边界语义至少在一片中完整；③ 每片带原文起止行号，随时回溯全文。</div>
+  <div class="fld">
+    <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:#333">
+      <input type="checkbox" checked> 保存后立即增量扫描
+    </label>
+  </div>
+  <div class="fld" style="border-top:1px dashed #e5e6ea;padding-top:8px">
+    <span class="repair-link" title="清空该源已入库数据后重扫——仅修复用，需二次确认">修复：全量重建此源（清数据重扫）</span>
+  </div>
+  <div class="drawer-foot">
+    <button class="btn primary" onclick="closeAll();toast('已添加数据源','「新数据源」保存成功，增量扫描已启动——完成后将弹系统通知')">保存并扫描</button>
+    <button class="btn" onclick="closeAll()">仅保存</button>
+    <button class="btn" onclick="closeAll()">取消</button>
+  </div>
+</div>
+
+<!-- 删除三选弹窗 -->
+<div class="modal" id="delModal">
+  <h3>删除源「家族文档库」</h3>
+  <p class="mono" style="margin-bottom:10px">已入库：244 文档 / 3912 片——数据如何处理，你来选：</p>
+  <div class="opt sel" onclick="optPick(this)">
+    <input type="radio" checked>
+    <div><b>停用（推荐）</b><p>源从列表移除但数据保留在库中，检索/图谱仍可见；可随时重新添加同路径恢复</p></div>
+  </div>
+  <div class="opt" onclick="optPick(this)">
+    <input type="radio">
+    <div><b>删除源，保留数据</b><p>源配置删除；已入库分片留在 kb.db（不再更新），检索仍能命中</p></div>
+  </div>
+  <div class="opt" onclick="optPick(this)">
+    <input type="radio">
+    <div><b>删除源并清除数据</b><p>连 kb.db 中该源的分片 / 图谱节点 / 检索索引一并清除（二次确认）</p></div>
+  </div>
+  <div class="drawer-foot">
+    <button class="btn danger" onclick="closeAll()">确认删除</button>
+    <button class="btn" onclick="closeAll()">取消</button>
+  </div>
+</div>
+
+<div class="toast-wrap" id="toastWrap"></div>
+
+<script>
+function toast(title, body, warn) {
+  const wrap = document.getElementById('toastWrap');
+  const el = document.createElement('div');
+  el.className = 'toast' + (warn ? ' warn' : '');
+  el.innerHTML = '<b>' + title + '</b><p>' + body + '</p>';
+  wrap.appendChild(el);
+  setTimeout(() => el.remove(), 5000);
+}
+function doSearchDemo() {
+  const q = document.getElementById('q').value.trim() || '多格式分片';
+  document.getElementById('ov-default').classList.add('hidden');
+  document.getElementById('ov-search').classList.remove('hidden');
+  document.querySelectorAll('.seg button').forEach((b, i) => b.classList.toggle('active', i === 0));
+  toast('检索完成', '「' + q + '」命中 2 段 · 耗时 1.2s —— 结果已就绪，点击命中查看详情（已写入操作历史）');
+}
+function toastScan(name) {
+  toast('扫描完成（增量）', name + '：+2 新增 / 1 更新 / 0 移除 · 现有 3912 片 —— 系统通知与页内提示双通道，已写入操作历史');
+}
+function toggleBdSize(e) {
+  e.stopPropagation();
+  const bd = document.getElementById('bd');
+  bd.classList.toggle('big');
+  bd.classList.add('open');
+  document.getElementById('bdSize').textContent = bd.classList.contains('big') ? '⤡ 还原' : '⤢ 放大';
+}
+function srcFilterPick(el) {
+  const chips = [...el.parentElement.querySelectorAll('.chip')];
+  if (el.textContent.trim() === '全部') { chips.forEach(c => c.classList.toggle('on', c === el)); return; }
+  el.classList.toggle('on');
+  const all = chips[0];
+  const anySrc = chips.slice(1).some(c => c.classList.contains('on'));
+  all.classList.toggle('on', !anySrc);
+}
+function segPick(btn, view) {
+  btn.parentElement.querySelectorAll('button').forEach(b => b.classList.toggle('active', b === btn));
+  document.getElementById('view-list').classList.toggle('hidden', view !== 'list');
+  document.getElementById('view-graph').classList.toggle('hidden', view !== 'graph');
+}
+function toggleTree(btn) {
+  const tree = btn.closest('.src-card').querySelector('.src-tree');
+  tree.classList.toggle('hidden');
+  btn.textContent = tree.classList.contains('hidden') ? '浏览文件 ▾' : '收起树 ▴';
+}
+function toggleOp(li) { li.classList.toggle('open'); }
+function toggleSec(id, btn) {
+  const body = document.getElementById(id);
+  body.classList.toggle('hidden');
+  btn.textContent = body.classList.contains('hidden') ? '展开 ▾' : '收起 ▴';
+}
+function foldLeft() { document.getElementById('layout').classList.add('folded'); }
+function unfoldLeft(scrollTo) {
+  document.getElementById('layout').classList.remove('folded');
+  if (scrollTo === 'history') {
+    const b = document.getElementById('sec-history-body');
+    if (b.classList.contains('hidden')) toggleSec('sec-history-body', b.parentElement.querySelector('.sec-toggle'));
+  }
+}
+function pickNode(name, el) {
+  document.querySelectorAll('.node-hit').forEach(n => n.classList.remove('sel'));
+  el.classList.add('sel');
+  showRight('节点 · ' + name, 'mofang/design/' + name);
+}
+function pickDoc(path) { showRight('文档 · ' + path.split('/').pop(), path); }
+function showRight(title, path) {
+  document.getElementById('rt-title').textContent = title;
+  document.getElementById('rt-path').textContent = path;
+  document.getElementById('right').classList.add('open');
+}
+function closeRight() { document.getElementById('right').classList.remove('open'); }
+function openAdd() {
+  document.getElementById('addDrawer').classList.add('show');
+  document.getElementById('mask').classList.add('show');
+  document.getElementById('delModal').classList.remove('show');
+}
+function openDelete() {
+  document.getElementById('delModal').classList.add('show');
+  document.getElementById('mask').classList.add('show');
+}
+function optPick(el) {
+  el.parentElement.querySelectorAll('.opt').forEach(o => o.classList.toggle('sel', o === el));
+  el.querySelector('input').checked = true;
+}
+function closeAll() {
+  document.getElementById('addDrawer').classList.remove('show');
+  document.getElementById('delModal').classList.remove('show');
+  document.getElementById('mask').classList.remove('show');
+}
+function openBottom(kind) {
+  document.getElementById('bd-chunk').classList.toggle('hidden', kind !== 'chunk');
+  document.getElementById('bd-timeline').classList.toggle('hidden', kind !== 'timeline');
+  document.getElementById('bd-sub').textContent = kind === 'timeline'
+    ? '全局变更流——按日期分组、点事件看 diff、历史按批次滚动补齐'
+    : '大内容放这：分片原文 / 全局变更流 / 事件 diff——默认收起';
+  const bd = document.getElementById('bd');
+  bd.classList.add('open');
+  bd.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+function addRule() {
+  const row = document.createElement('div');
+  row.className = 'rule-row';
+  row.innerHTML = '<input type="text" placeholder="目录名或路径前缀"><button class="del" onclick="delRule(this)">×</button>';
+  document.getElementById('ruleRows').appendChild(row);
+  row.querySelector('input').focus();
+}
+function delRule(btn) { btn.parentElement.remove(); }
+function addExt(el) {
+  const text = prompt('输入扩展名（如 .csv）');
+  if (!text) return;
+  const chip = document.createElement('span');
+  chip.className = 'ext-chip';
+  chip.innerHTML = text.startsWith('.') ? text : '.' + text;
+  const x = document.createElement('span');
+  x.className = 'x'; x.textContent = '×';
+  x.onclick = function () { chip.remove(); };
+  chip.appendChild(x);
+  el.parentElement.insertBefore(chip, el);
+}
+</script>
+</body>
+</html>
