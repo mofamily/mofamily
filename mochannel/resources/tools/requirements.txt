@@ -1,0 +1,15 @@
+# 墨渠 MoChannel 用到的工具（随安装包一起提供，用户不需要单独下载或安装）。
+# 版本固定：下面这一组是 2026-12-09 在 Windows + 嵌入式 Python 3.12.10 上实际装好并跑通过的组合。
+# 改动这里的版本后，请重新执行 npm run tools:runtime 生成运行环境，并用真实的图片和视频再测一遍。
+yt-dlp==2026.11.23
+faster-whisper==1.2.1
+# av 必须低于 15：15 起去掉了 faster-whisper 1.2.1 还在用的一项参数，装上新版转写会直接报错（已实测）。
+av==14.2.0
+ctranslate2==4.9.2
+paddleocr==3.8.0
+paddlex==3.8.0
+# paddlepaddle 是 PaddleOCR 的计算引擎，不会随 PaddleOCR 自动安装，必须单独列出。
+paddlepaddle==3.3.1
+onnxruntime==1.32.0
+# ffmpeg：生成运行环境时从这个包里取出 ffmpeg 可执行文件，放到运行环境的 ffmpeg 下。
+imageio-ffmpeg==0.8.2

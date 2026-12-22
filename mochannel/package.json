@@ -1,0 +1,48 @@
+{
+  "name": "mochannel",
+  "version": "0.1.0",
+  "description": "墨渠 MoChannel —— 家族内容入口：来源接入→甄别→联网验证→文档→对接墨库（墨家族 · 墨渠·引水）",
+  "author": "jz",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.20.0 <23"
+  },
+  "type": "module",
+  "main": "out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "start": "npm run build && electron .",
+    "icons": "node scripts/rasterize-icons.mjs",
+    "tools:runtime": "node scripts/build-tools-runtime.mjs",
+    "pack": "npm run typecheck && npm test && npm run build && node scripts/build-win.mjs --dir",
+    "dist": "npm run typecheck && npm test && npm run build && node scripts/build-win.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test \"tests/*.test.ts\"",
+    "verify:ui": "node scripts/verify-ui.mjs"
+  },
+  "dependencies": {
+    "@mofamily/kernel": "file:../mokernel",
+    "@napi-rs/canvas": "^1.2.1",
+    "mammoth": "^1.13.1",
+    "naive-ui": "^2.40.3",
+    "pdf-parse": "^1.1.4",
+    "pdfjs-dist": "^6.5.438",
+    "sql.js": "^1.13.0",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/sql.js": "^1.4.9",
+    "@vitejs/plugin-vue": "^5.2.0",
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8",
+    "electron-vite": "^3.0.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.0"
+  },
+  "allowScripts": {
+    "electron@33.4.11": true,
+    "esbuild@0.25.12": true
+  }
+}

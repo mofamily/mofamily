@@ -1,0 +1,41 @@
+beforePack: scripts/materialize-kernel.cjs
+afterPack: scripts/embed-icon.cjs
+appId: cn.mofamily.mochannel
+productName: 墨渠
+directories:
+  output: release
+files:
+  - out/**/*
+  - package.json
+  - '!**/*.map'
+extraResources:
+  - from: resources
+    to: resources
+  # 随安装包带的工具运行环境（Python、开源工具、ffmpeg、模型，约 1.8 GB）：由 npm run tools:runtime 生成。
+  # 墨渠运行时从 <程序资源目录>\resources\tools-runtime 使用它，用户不需要另外下载。
+  - from: vendor/tools-runtime
+    to: resources/tools-runtime
+    filter: ['**/*', '!**/.whisper-download/**']
+asar: true
+asarUnpack:
+  - '**/*.node'
+  - '**/*.dll'
+win:
+  signAndEditExecutable: false
+  icon: build/icon.png
+  target:
+    - target: nsis
+      arch: [x64]
+  artifactName: 墨渠-${version}-${arch}-安装包.${ext}
+portable:
+  artifactName: 墨渠-${version}-${arch}-便携版.${ext}
+nsis:
+  include: build/installer.nsh
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: 墨渠
+  deleteAppDataOnUninstall: false
+publish: null

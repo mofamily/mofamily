@@ -1,0 +1,8 @@
+node_modules/
+out/
+dist/
+*.log
+.tmp-verify/
+
+# 随安装包带的工具运行环境（约 1.8 GB，由 npm run tools:runtime 生成，不进版本库）
+vendor/
