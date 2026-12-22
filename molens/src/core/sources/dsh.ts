@@ -1,0 +1,169 @@
+// DSH（DeepSeek 桌面版）用量源适配器（V17 多源，调研 R2/R3 定案）：
+//   数据源：~/.dsh/dsh-usage/usage-ledger.json（DSH_DATA_DIR 可覆盖）。
+//   格式（实探确认）：{ version, days: { "<yyyy-MM-dd>": { "<provider>": { "<model>": {
+//     inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens, calls, cost } } } } }
+//   —— days 是**按日聚合流水**（每天独立计数，非跨天累计），直接映射 CallEvent：
+//     tokensIn = input + cacheRead + cacheWrite（缓存属输入侧真实消耗）
+//     tokensOut = output + reasoning（推理属输出侧真实消耗）
+//     time = 该日本地零点（账本按 localDay 分组自然归到当天）；latencyMs=null（日聚合无延迟）；
+//     ok=true（usage 只记成功调用）；cost 丢弃（CallEvent 无此字段，不猜数——mofang 同款）。
+//   增量策略（与 mofang 源不同——days 是真历史聚合，**回填合理**）：
+//     新键（date::provider::model 首见）→ 立即入账（历史日期一次性补齐真实账目）；
+//     已有键值变大（当日持续写入）→ 差额入账；值不变 → 跳过。
+//   快照 state（dsh-state.json）：与墨坊源同模式——丢 state 即重新全量入账，
+//     幂等键（整行内容 hash）保证不重复（同值行 hash 相同被 INSERT OR IGNORE 挡住）。
+//   语义偏差（如实文档化）：CallEvent 无"次数"字段——DSH 渠道的调用数 = 日聚合事件数，
+//     非真实调用次数（token 总量准确是核心价值；schema 不为此扩字段）。
+
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { atomicWrite } from '@mofamily/kernel';
+import type { CallEvent } from '@mofamily/kernel';
+import type { Ledger } from '../ledger.ts';
+
+/** F7 修复：校验日期键格式（yyyy-MM-dd），畸形日期不抛 Invalid Date。 */
+function isValidDate(s: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(new Date(`${s}T12:00:00`).getTime());
+}
+
+/** DSH 数据目录解析（DSH_DATA_DIR 测试/排障覆盖，缺省 ~/.dsh）。 */
+export function locateDshDir(env: NodeJS.ProcessEnv = process.env, home?: string): string {
+  if (env.DSH_DATA_DIR) return env.DSH_DATA_DIR;
+  const base = home ?? env.USERPROFILE ?? env.HOME ?? '';
+  return path.join(base, '.dsh');
+}
+
+export function dshStateFileOf(dataDir: string): string {
+  return path.join(dataDir, 'dsh-state.json');
+}
+
+/** 扁平化后的日聚合行。 */
+export interface DshUsageRow {
+  date: string;
+  provider: string;
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  reasoningTokens: number;
+  calls: number;
+}
+
+/** 读 usage-ledger.json 全量日聚合行（坏文件/缺文件返回空数组——DSH 没装是常态）。 */
+export async function readDshUsage(ledgerFile: string): Promise<DshUsageRow[]> {
+  let raw: string;
+  try {
+    raw = await fs.readFile(ledgerFile, 'utf8');
+  } catch {
+    return [];
+  }
+  let doc: unknown;
+  try {
+    doc = JSON.parse(raw);
+  } catch {
+    return []; // 坏 JSON 不抛错——宁可少读不读脏
+  }
+  const days = (doc as { days?: unknown }).days;
+  if (!days || typeof days !== 'object') return [];
+  const rows: DshUsageRow[] = [];
+  for (const [date, providers] of Object.entries(days as Record<string, unknown>)) {
+    if (!providers || typeof providers !== 'object') continue;
+    for (const [provider, models] of Object.entries(providers as Record<string, unknown>)) {
+      if (!models || typeof models !== 'object') continue;
+      for (const [model, usage] of Object.entries(models as Record<string, unknown>)) {
+        if (!usage || typeof usage !== 'object') continue;
+        const u = usage as Record<string, unknown>;
+        const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0);
+        rows.push({
+          date, provider, model: model || 'unknown',
+          inputTokens: num(u.inputTokens),
+          outputTokens: num(u.outputTokens),
+          cacheReadTokens: num(u.cacheReadTokens),
+          cacheWriteTokens: num(u.cacheWriteTokens),
+          reasoningTokens: num(u.reasoningTokens),
+          calls: num(u.calls),
+        });
+      }
+    }
+  }
+  return rows;
+}
+
+export interface DshIngestResult {
+  ok: boolean;
+  error?: string;
+  /** 本次转成事件入账的条数（含历史回填）。 */
+  emitted: number;
+  inserted: number;
+  /** ledger 里的日聚合行数（0 = 未装 DSH 或库为空）。 */
+  rows: number;
+}
+
+interface DshState {
+  version: number;
+  /** `date::provider::model` → 上次见到的聚合值（tokens 按 in/out 两侧合并存）。 */
+  rows: Record<string, { i: number; o: number; c: number }>;
+}
+
+/** 日聚合行 → CallEvent。tokensIn/Out 按输入/输出侧合并（见文件头映射说明）。
+ *  transition：累计值跃迁描述（如 `1200->1800/300->450`），作为幂等键的一部分——
+ *  DSH 的 time 固定为当日正午，同日两次相同增量若不带跃迁会被 hash 误判为重放而丢账。 */
+export function dshRowToEvent(row: DshUsageRow, tokensIn: number, tokensOut: number, transition?: string): CallEvent {
+  return {
+    dedupeKey: transition ?? null,
+    software: 'dsh',
+    model: row.model,
+    upstream: row.provider,
+    tokensIn,
+    tokensOut,
+    latencyMs: null,
+    ok: true,
+    time: isValidDate(row.date) ? new Date(`${row.date}T12:00:00`).toISOString() : new Date().toISOString(), // F7 修复：畸形日期键不抛 Invalid Date，回退当前时间
+    category: null,
+    source: 'dsh',
+    schema_version: 1,
+  };
+}
+
+/** 采集一轮 DSH 增量。ledger 不存在/不可读 → ok:false（没装是常态，静默旁观）。 */
+export async function ingestDsh(opts: { dataDir: string; ledger: Ledger; ledgerFile?: string }): Promise<DshIngestResult> {
+  const ledgerFile = opts.ledgerFile ?? path.join(locateDshDir(process.env), 'dsh-usage', 'usage-ledger.json');
+  let rows: DshUsageRow[];
+  try {
+    rows = await readDshUsage(ledgerFile);
+  } catch (error) {
+    return { ok: false, error: `DSH 用量账本不可读：${(error as Error).message}`, emitted: 0, inserted: 0, rows: 0 };
+  }
+  if (!rows.length) return { ok: true, emitted: 0, inserted: 0, rows: 0 };
+
+  const stateFile = dshStateFileOf(opts.dataDir);
+  let state: DshState = { version: 1, rows: {} };
+  try {
+    const parsed = JSON.parse(await fs.readFile(stateFile, 'utf8')) as DshState;
+    if (parsed && typeof parsed === 'object' && parsed.rows && typeof parsed.rows === 'object') state = parsed;
+  } catch { /* 无 state → 全量首入（回填） */ }
+
+  const events: CallEvent[] = [];
+  const nextState: DshState['rows'] = { ...state.rows };
+  for (const row of rows) {
+    const key = `${row.date}::${row.provider}::${row.model}`;
+    const totalIn = row.inputTokens + row.cacheReadTokens + row.cacheWriteTokens;
+    const totalOut = row.outputTokens + row.reasoningTokens;
+    nextState[key] = { i: totalIn, o: totalOut, c: row.calls };
+    const prev = state.rows[key];
+    if (prev) {
+      const dIn = totalIn - prev.i;
+      const dOut = totalOut - prev.o;
+      if (dIn <= 0 && dOut <= 0) continue; // 无变化（纯成本刷新/重复读）不造假事件
+      if (dIn < 0 || dOut < 0) continue; // F1 修复：负差额（修订历史下调）不造事件，只推进快照
+      events.push(dshRowToEvent(row, dIn, dOut, `${prev.i}->${totalIn}/${prev.o}->${totalOut}`)); // 当日增量差额
+    } else {
+      events.push(dshRowToEvent(row, totalIn, totalOut, `init:${totalIn}/${totalOut}`)); // 新键：当日全量入账（含历史回填）
+    }
+  }
+
+  const written = await opts.ledger.insertEvents(events);
+  await atomicWrite(stateFile, JSON.stringify({ version: 1, rows: nextState }, null, 2));
+  return { ok: true, emitted: events.length, inserted: written.inserted, rows: rows.length };
+}
