@@ -1,0 +1,61 @@
+{
+  "name": "mokb",
+  "version": "0.1.0",
+  "description": "墨库 MoKB —— 知识图谱：分片归档/问答检索/路径直达/关联图（墨家族 · 墨库·藏识）",
+  "author": "jz",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.20.0 <23"
+  },
+  "type": "module",
+  "files": [
+    "out/**/*",
+    "package.json",
+    "electron-builder.yml",
+    "README.md"
+  ],
+  "main": "out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "npm run build:service && electron-vite build",
+    "build:service": "vite build --config vite.service.config.ts",
+    "start": "npm run build && electron .",
+    "icons": "node scripts/rasterize-icons.mjs",
+    "stage:duckpgq": "node scripts/stage-duckpgq.mjs",
+    "pack": "npm run typecheck && npm test && npm run build && npm run stage:duckpgq && node scripts/build-win.mjs --dir",
+    "dist": "npm run typecheck && npm test && npm run build && npm run stage:duckpgq && node scripts/build-win.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test \"tests/*.test.ts\"",
+    "verify:ui": "node scripts/verify-ui.mjs",
+    "probe:abi": "node scripts/zvec-abi-probe.cjs",
+    "smoke:v21": "node --experimental-strip-types scripts/v21-smoke.ts",
+    "smoke:v22": "node --experimental-strip-types scripts/v22-smoke.ts",
+    "acceptance": "node --experimental-strip-types scripts/v23-acceptance.ts",
+    "smoke:v24": "node --experimental-strip-types scripts/v24-smoke.ts"
+  },
+  "dependencies": {
+    "@duckdb/node-api": "1.5.6-r.2",
+    "@huggingface/transformers": "^4.3.2",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@mofamily/kernel": "file:../mokernel",
+    "@vicons/ionicons5": "^0.13.0",
+    "@zvec/zvec": "^0.4.1",
+    "naive-ui": "^2.40.3",
+    "sql.js": "^1.13.0",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/sql.js": "^1.4.9",
+    "@vitejs/plugin-vue": "^5.2.0",
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8",
+    "electron-vite": "^3.0.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.0"
+  },
+  "allowScripts": {
+    "electron@33.4.11": true,
+    "esbuild@0.25.12": true
+  }
+}

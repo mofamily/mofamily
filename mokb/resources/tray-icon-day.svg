@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
+  <!-- 墨库托盘·日间 -->
+  <path d="M22 75H74" fill="none" stroke="#202428" stroke-width="7" stroke-linecap="round"/>
+  <rect x="24" y="35" width="14" height="35" rx="4" fill="none" stroke="#202428" stroke-width="7"/>
+  <rect x="41" y="23" width="14" height="47" rx="4" fill="none" stroke="#202428" stroke-width="7"/>
+  <rect x="58" y="39" width="14" height="31" rx="4" fill="none" stroke="#202428" stroke-width="7"/>
+  <path d="M29 44V60M46 32V60M63 48V60" fill="none" stroke="#202428" stroke-width="5" stroke-linecap="round" opacity=".55"/>
+</svg>

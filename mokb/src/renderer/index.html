@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>墨库 MoKB</title>
+    <script>
+      // 必须在模块求值前恢复主题，避免深色首帧先闪白。
+      (() => {
+        let choice = 'system';
+        try {
+          const saved = localStorage.getItem('mokb-theme');
+          if (saved === 'system' || saved === 'light' || saved === 'dark') choice = saved;
+        } catch { /* 隐私模式 */ }
+        const dark = choice === 'dark' || (choice === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.classList.toggle('dark', dark);
+      })();
+    </script>
+    <style>html { background: #F3F5F2; } html.dark { background: #141816; }</style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
