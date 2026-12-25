@@ -1,0 +1,707 @@
+<script setup lang="ts">
+// 来源与费率（2026-12-24 v1.2）：39 条预置 agent、L4 自定义来源、一键初始化、
+// 缓存三价 + 计价单位切换 + 定价表搜索筛选、模板 v1 严格导出/导入、采集周期与同步状态。
+// 全部本地，绝不联网调价。
+
+import { ref, computed, inject, onMounted } from 'vue';
+import { NButton, NInput, NInputNumber, NSelect, NTag, NEmpty } from 'naive-ui';
+import {
+  molensApi, fmtTime, fmtPercent,
+  type SourceView, type SourceDocView, type CustomSourceView,
+  type PricingDocView, type PriceRuleView, type CreditsView, type PricingInitView,
+  type PricingValidateView, type SettingsView as SettingsViewData,
+} from '../api.ts';
+import { normalizeSoftware } from '../../../core/software.ts';
+import { useUsageFilter } from '../composables/useUsageFilter.ts';
+
+const props = defineProps<{ wizardOnly?: boolean }>();
+const emit = defineEmits<{ (e: 'open-wizard'): void }>();
+const f = inject('usageFilter') as ReturnType<typeof useUsageFilter>;
+const settingsAction = inject('settingsAction', ref<string | null>(null));
+const settings = computed(() => f.settings.value);
+const unitFactor = computed(() => settings.value?.priceUnit === 'per1M' ? 1000 : 1);
+const unitName = computed(() => settings.value?.priceUnit === 'per1M' ? '1M' : '1K');
+
+const sources = ref<SourceView[]>([]);
+const detailed = ref<Array<{ id: string; label: string; paths: string[]; files: string[] }>>([]);
+const sourceDoc = ref<SourceDocView>({ version: 1, custom: [], enabledCandidates: [] });
+const pricing = ref<PricingDocView>({ version: 1, rules: [] });
+const credits = ref<CreditsView>({ snapshots: [], events: [] });
+const note = ref('');
+const error = ref('');
+const loading = ref(false);
+const freshEvents = ref<Awaited<ReturnType<typeof molensApi.events>>>([]);
+
+const emptyRateForm = () => ({ upstream: '', model: '', currency: 'CNY', input: 0, output: 0, cacheRead: null as number | null, cacheWrite: null as number | null, reasoning: null as number | null, points: null as number | null });
+const ruleForm = ref(emptyRateForm());
+const credit = ref({ software: '', provider: '', balance: 0, unit: 'points', note: '' });
+const ADAPTER_TEMPLATES = [
+  { label: '通用字段映射', value: '' },
+  { label: 'CodeArts 协议', value: 'codearts' },
+  { label: '千问协议', value: 'qwen' },
+  { label: 'ZCode 协议', value: 'zcode' },
+  { label: 'MiniMax 协议', value: 'minimax' },
+  { label: 'WPS 灵犀协议', value: 'lingxi' },
+  { label: 'AutoClaw 协议', value: 'autoclaw' },
+] as const;
+const customForm = ref({ label: '', path: '', format: 'jsonl' as 'jsonl' | 'json', mappingText: '', adapterId: '' });
+const initPreview = ref<PricingInitView | null>(null);
+const initDraft = ref<Array<PriceRuleView & { calls: number; tokens: number }>>([]);
+const initCreditRows = ref<Array<{ provider: string; balance: number; unit: string }>>([]);
+
+const filters = ref({ search: '', upstream: '', basis: 'all', effective: 'all', sort: 'calls' });
+const rulePage = ref(1);
+const RULE_PAGE_SIZE = 30;
+const importPreview = ref<PricingValidateView | null>(null);
+const importStrategy = ref<'skip' | 'overwrite'>('skip');
+const fileInput = ref<HTMLInputElement | null>(null);
+
+const upstreamOptions = computed(() => [...new Set((freshEvents.value ?? []).map(e => e.upstream))].sort().map(u => ({ label: u, value: u })));
+const modelOptions = computed(() => {
+  const list = (freshEvents.value ?? []).filter(e => !ruleForm.value.upstream || e.upstream === ruleForm.value.upstream);
+  return [...new Set(list.map(e => e.model))].sort().map(m => ({ label: m, value: m }));
+});
+const softwareOptions = computed(() => [...new Set((freshEvents.value ?? []).map(e => normalizeSoftware(e.software, e.upstream, e.source)))].sort().map(s => ({ label: s, value: s })));
+const detailMap = computed(() => new Map(detailed.value.map(d => [d.id, d])));
+const connectedIds = computed(() => new Set(sources.value.filter(s => s.enabled).map(s => s.id)));
+
+const statsByRule = computed(() => {
+  const map = new Map<string, { calls: number; tokens: number; cacheTokens: number; basis: Record<string, number> }>();
+  for (const e of freshEvents.value ?? []) {
+    const key = `${e.upstream}::${e.model}`;
+    const prev = map.get(key) ?? { calls: 0, tokens: 0, cacheTokens: 0, basis: {} };
+    prev.calls++;
+    prev.tokens += (e.tokens_in ?? 0) + (e.tokens_out ?? 0);
+    prev.cacheTokens += (e.tokens_cache_read ?? 0) + (e.tokens_cache_write ?? 0);
+    if (e.cost_basis) prev.basis[e.cost_basis] = (prev.basis[e.cost_basis] ?? 0) + 1;
+    map.set(key, prev);
+  }
+  return map;
+});
+
+function cacheHitRate(upstream: string, model: string): number | null {
+  const s = statsByRule.value.get(`${upstream}::${model}`);
+  if (!s || s.tokens + s.cacheTokens <= 0) return null;
+  return s.cacheTokens / (s.tokens + s.cacheTokens);
+}
+
+const filteredRules = computed(() => {
+  const q = filters.value.search.trim().toLowerCase();
+  const now = Date.now();
+  return pricing.value.rules.map((r, index) => ({ ...r, _index: index }))
+    .filter(r => {
+      if (q && !`${r.model} ${r.upstream} ${r.software ?? ''}`.toLowerCase().includes(q)) return false;
+      if (filters.value.upstream && r.upstream !== filters.value.upstream) return false;
+      if (filters.value.basis !== 'all') {
+        const b = statsByRule.value.get(`${r.upstream}::${r.model}`)?.basis ?? {};
+        const priced = (b.reported ?? 0) + (b.priced ?? 0) + (b.estimated ?? 0);
+        if (filters.value.basis === 'missing' ? priced > 0 : !(b[filters.value.basis] > 0)) return false;
+      }
+      if (filters.value.effective === 'active' && r.effectiveTo && Date.parse(r.effectiveTo) < now) return false;
+      if (filters.value.effective === 'expired' && !(r.effectiveTo && Date.parse(r.effectiveTo) < now)) return false;
+      return true;
+    })
+    .sort((a, b) => {
+      if (filters.value.sort === 'model') return a.model.localeCompare(b.model);
+      if (filters.value.sort === 'input') return (b.inputPer1K ?? 0) - (a.inputPer1K ?? 0);
+      return (statsByRule.value.get(`${b.upstream}::${b.model}`)?.calls ?? 0)
+        - (statsByRule.value.get(`${a.upstream}::${a.model}`)?.calls ?? 0);
+    });
+});
+
+const pagedRules = computed(() => filteredRules.value.slice((rulePage.value - 1) * RULE_PAGE_SIZE, rulePage.value * RULE_PAGE_SIZE));
+const rulePages = computed(() => Math.max(1, Math.ceil(filteredRules.value.length / RULE_PAGE_SIZE)));
+
+function fmtUnitPrice(per1K?: number | null): string {
+  return per1K === undefined || per1K === null ? '—' : String(Math.round(per1K * unitFactor.value * 1e6) / 1e6);
+}
+function toStored(display?: number | null): number | undefined {
+  return display === undefined || display === null ? undefined : Math.round((display / unitFactor.value) * 1e6) / 1e6;
+}
+function fromStored(stored?: number | null): number | null {
+  return stored === undefined || stored === null ? null : Math.round(stored * unitFactor.value * 1e6) / 1e6;
+}
+
+async function load(): Promise<void> {
+  loading.value = true;
+  error.value = '';
+  try {
+    const [s, d, doc, p, c, ev, st, ss] = await Promise.all([
+      molensApi.sourcesList(), molensApi.sourcesDetailed(), molensApi.sourcesGet(),
+      molensApi.pricingGet(), molensApi.creditsGet(), molensApi.events({ days: 0, status: 'all', limit: 1000 }),
+      molensApi.settingsGet(), molensApi.sourceStates(),
+    ]);
+    sources.value = s; detailed.value = d; sourceDoc.value = doc;
+    pricing.value = p; credits.value = c; freshEvents.value = ev;
+    sourceStates.value = ss;
+    if (f.settings.value) Object.assign(f.settings.value, st);
+  } catch (e) { error.value = (e as Error).message; }
+  finally { loading.value = false; }
+}
+
+async function setPreference(patch: Parameters<typeof molensApi.settingsSave>[0]): Promise<void> {
+  error.value = '';
+  try {
+    const saved = await molensApi.settingsSave(patch);
+    if (f.settings.value) Object.assign(f.settings.value, saved);
+    note.value = '偏好已保存并即时生效';
+  } catch (e) { error.value = (e as Error).message; }
+}
+
+async function saveCustom(next: CustomSourceView[]): Promise<void> {
+  sources.value = await molensApi.sourcesSave({ enabledCandidates: sourceDoc.value.enabledCandidates, custom: next });
+  sourceDoc.value = await molensApi.sourcesGet();
+}
+
+function useDetectedPath(label: string, path: string): void {
+  customForm.value = { label, path, format: 'jsonl', mappingText: '', adapterId: '' };
+  note.value = `已带入 ${label} 的真实路径，选择格式并补字段映射后可添加为自定义来源`;
+}
+
+async function addCustom(): Promise<void> {
+  if (!customForm.value.label.trim() || !customForm.value.path.trim()) { error.value = '名称与只读文件路径必填'; return; }
+  error.value = '';
+  try {
+    let mapping: Record<string, string> | undefined;
+    if (customForm.value.mappingText.trim()) mapping = JSON.parse(customForm.value.mappingText) as Record<string, string>;
+    const entry: CustomSourceView = {
+      id: `custom-${Date.now()}`, label: customForm.value.label.trim(),
+      path: customForm.value.path.trim(), format: customForm.value.format,
+      mapping, adapterId: customForm.value.adapterId || undefined, granularity: 'single', enabled: true,
+    };
+    await saveCustom([...sourceDoc.value.custom, entry]);
+    customForm.value = { label: '', path: '', format: 'jsonl', mappingText: '', adapterId: '' };
+    note.value = '自定义来源已添加（只读，下轮采集生效）';
+  } catch (e) { error.value = `添加失败：${(e as Error).message}`; }
+}
+
+async function removeCustom(id: string): Promise<void> {
+  error.value = '';
+  try { await saveCustom(sourceDoc.value.custom.filter(c => c.id !== id)); note.value = '已移除自定义来源'; }
+  catch (e) { error.value = (e as Error).message; }
+}
+
+async function addRule(): Promise<void> {
+  if (!ruleForm.value.upstream || !ruleForm.value.model) { error.value = '请先从下拉选择渠道与模型'; return; }
+  error.value = '';
+  try {
+    const newRule: PriceRuleView = {
+      upstream: ruleForm.value.upstream, model: ruleForm.value.model, currency: ruleForm.value.currency,
+      inputPer1K: toStored(ruleForm.value.input) ?? 0,
+      outputPer1K: toStored(ruleForm.value.output) ?? 0,
+      cacheReadPer1K: toStored(ruleForm.value.cacheRead),
+      cacheWritePer1K: toStored(ruleForm.value.cacheWrite),
+      reasoningPer1K: toStored(ruleForm.value.reasoning),
+      pointsPer1K: toStored(ruleForm.value.points),
+    };
+    const dup = pricing.value.rules.some(r => r.upstream === newRule.upstream && r.model === newRule.model && (r.effectiveFrom ?? '') === (newRule.effectiveFrom ?? ''));
+    if (dup) { error.value = '该渠道+模型+生效期的规则已存在，请直接修改或先删除旧规则'; return; }
+    pricing.value = await molensApi.pricingSave({ version: pricing.value.version + 1, rules: [...pricing.value.rules, newRule] });
+    ruleForm.value = emptyRateForm();
+    note.value = '费率规则已保存到本地 pricing.json（不联网调价）';
+  } catch (e) { error.value = (e as Error).message; }
+}
+
+async function removeRule(index: number): Promise<void> {
+  error.value = '';
+  try {
+    pricing.value = await molensApi.pricingSave({ version: pricing.value.version + 1, rules: pricing.value.rules.filter((_, i) => i !== index) });
+    note.value = '已删除费率规则（历史账本不变）';
+  } catch (e) { error.value = (e as Error).message; }
+}
+
+async function addCredit(): Promise<void> {
+  if (!credit.value.software || !credit.value.provider) { error.value = '请选择软件与提供方'; return; }
+  error.value = '';
+  try {
+    await molensApi.creditSnapshot({ ...credit.value, source: 'manual' });
+    credit.value = { software: '', provider: '', balance: 0, unit: 'points', note: '' };
+    credits.value = await molensApi.creditsGet();
+    note.value = '已登记余额快照（独立于调用账本）';
+  } catch (e) { error.value = (e as Error).message; }
+}
+
+async function openInitWizard(): Promise<void> {
+  error.value = '';
+  try {
+    initPreview.value = await molensApi.pricingInit();
+    initDraft.value = initPreview.value.models.map(m => ({
+      ...(m.suggested ?? { upstream: m.upstream, model: m.model, currency: 'CNY', inputPer1K: 0, outputPer1K: 0 }),
+      upstream: m.upstream, model: m.model, calls: m.calls, tokens: m.tokens,
+    }));
+    initCreditRows.value = upstreamOptions.value.map(u => ({ provider: u.value, balance: 0, unit: 'points' }));
+    note.value = '已生成费率草稿（含缓存三价）与余额登记行，可调整后一键写入；余额只需填写数字';
+  } catch (e) { error.value = (e as Error).message; }
+}
+
+async function applyInitWizard(): Promise<void> {
+  error.value = '';
+  try {
+    const newRules: PriceRuleView[] = initDraft.value.map(d => ({
+      upstream: d.upstream, model: d.model, currency: d.currency,
+      inputPer1K: d.inputPer1K, outputPer1K: d.outputPer1K,
+      cacheReadPer1K: d.cacheReadPer1K, cacheWritePer1K: d.cacheWritePer1K, reasoningPer1K: d.reasoningPer1K,
+    }));
+    const seen = new Set(pricing.value.rules.map(r => `${r.upstream}::${r.model}::${r.effectiveFrom ?? ''}`));
+    const fresh = newRules.filter(r => { const k = `${r.upstream}::${r.model}::${r.effectiveFrom ?? ''}`; if (seen.has(k)) return false; seen.add(k); return true; });
+    pricing.value = await molensApi.pricingSave({ version: pricing.value.version + 1, rules: [...pricing.value.rules, ...fresh] });
+    initPreview.value = null;
+    note.value = `已写入 ${fresh.length} 条新费率（跳过 ${newRules.length - fresh.length} 条重复），可在下方继续微调`;
+  } catch (e) { error.value = (e as Error).message; }
+}
+
+async function applyInitBalances(): Promise<void> {
+  const rows = initCreditRows.value.filter(r => r.balance > 0);
+  if (!rows.length) { error.value = '请至少填写一个大于 0 的余额数字'; return; }
+  error.value = '';
+  try {
+    for (const r of rows) {
+      await molensApi.creditSnapshot({ software: 'manual', provider: r.provider, balance: r.balance, unit: r.unit, source: 'manual' });
+    }
+    credits.value = await molensApi.creditsGet();
+    note.value = `已登记 ${rows.length} 条余额快照（无需逐条手填来源）`;
+  } catch (e) { error.value = (e as Error).message; }
+}
+
+function downloadJson(filename: string, data: unknown): void {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename; a.click();
+  URL.revokeObjectURL(url);
+}
+
+async function exportPricing(scope: 'defaults' | 'user' | 'merged'): Promise<void> {
+  error.value = '';
+  try {
+    const doc = await molensApi.pricingExport(scope);
+    const stamp = new Date().toISOString().replace(/[-:]/g, '-').replace('T', ' ').slice(0, 19);
+    downloadJson(`molens-pricing-${scope}-${stamp}.json`, doc);
+    note.value = `已导出 ${scope} 范围费率模板（${doc.rules.length} 条，仅本机文件）`;
+  } catch (e) { error.value = (e as Error).message; }
+}
+
+async function onImportFile(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  error.value = '';
+  importPreview.value = null;
+  try {
+    const text = await file.text();
+    importText.value = text;
+    const result = await molensApi.pricingValidate(text);
+    importPreview.value = result;
+    if (!result.ok) error.value = (result.errors ?? []).join(' | ');
+    else note.value = `模板校验通过：${result.doc?.rules.length ?? 0} 条规则，请确认导入策略`;
+  } catch (e) { error.value = `读取失败：${(e as Error).message}`; }
+  finally { input.value = ''; }
+}
+
+async function confirmImport(): Promise<void> {
+  if (!importPreview.value?.ok) return;
+  // 重新读取校验结果对应的文本：validate 不持久保存原文，因此用隐藏缓存
+  if (!importText.value) { error.value = '请重新选择文件'; return; }
+  error.value = '';
+  try {
+    const res = await molensApi.pricingImport({ jsonText: importText.value, strategy: importStrategy.value });
+    if (!res.ok) { error.value = (res.errors ?? []).join(' | '); return; }
+    note.value = `导入完成：新增 ${res.added} · 覆盖 ${res.overwritten} · 跳过 ${res.skipped}`;
+    importPreview.value = null;
+    importText.value = '';
+    await load();
+  } catch (e) { error.value = (e as Error).message; }
+}
+
+const importText = ref('');
+const probeReports = ref<Awaited<ReturnType<typeof molensApi.adaptersProbe>>>([]);
+const SUB_TABS = [
+  { key: 'sources', label: '数据来源' },
+  { key: 'custom', label: '自定义来源' },
+  { key: 'pricing', label: '费率表' },
+  { key: 'credits', label: '积分余量' },
+] as const;
+const subTab = ref<'sources' | 'custom' | 'pricing' | 'credits'>('sources');
+const sourceSearch = ref('');
+
+function jumpTo(id: typeof subTab.value): void {
+  subTab.value = id;
+  document.getElementById(`sec-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+const filteredSources = computed(() => {
+  const q = sourceSearch.value.trim().toLowerCase();
+  if (!q) return sources.value;
+  return sources.value.filter(s => `${s.label} ${s.note ?? ''} ${adapterStatus(s).label} ${collectStatus(s).label} ${(detailMap.value.get(s.id)?.paths ?? s.paths).join(' ')}`.toLowerCase().includes(q));
+});
+
+const sourceStates = ref<Record<string, { status: 'collecting' | 'collected' | 'failed'; at: string; inserted: number; error?: string }>>({});
+
+type StatusTag = { label: string; type: 'success' | 'warning' | 'default' | 'info' | 'error' };
+
+/** 适配状态（静态能力）：本机是否发现、是否有专用适配器。 */
+function adapterStatus(s: SourceView): StatusTag {
+  if (s.adapterImplemented) return { label: '已适配', type: 'success' };
+  if (s.noUsage) return { label: '已发现 · 无用量', type: 'warning' };
+  if (detailMap.value.get(s.id)?.paths.length) return { label: '已发现 · 未适配', type: 'warning' };
+  return { label: '未发现', type: 'default' };
+}
+
+/** 采集状态（动态运行）：是否接入、是否采到数据、是否正在采集。 */
+function collectStatus(s: SourceView): StatusTag {
+  const st = sourceStates.value[s.id];
+  if (st?.status === 'collecting') return { label: '采集中', type: 'info' };
+  if (st?.status === 'failed') return { label: '采集失败', type: 'error' };
+  const recent = settings.value?.lastIngest?.adapters?.find(a => a.id === s.id);
+  if (s.enabled || s.adapterImplemented) {
+    const hasCollected = (st?.status === 'collected' && st.inserted > 0) || (recent && recent.inserted > 0);
+    if (hasCollected) return { label: '已采集', type: 'success' };
+    if (st || recent) return { label: '已接入', type: 'success' };
+    return { label: '未采集', type: 'default' };
+  }
+  return { label: '—', type: 'default' };
+}
+
+async function collectOne(id: string): Promise<void> {
+  error.value = '';
+  sourceStates.value = { ...sourceStates.value, [id]: { status: 'collecting', at: new Date().toISOString(), inserted: 0 } };
+  try {
+    const res = await molensApi.ingestSource(id);
+    sourceStates.value = await molensApi.sourceStates();
+    if (!res.ok) { error.value = `${id} 采集失败：${res.error ?? '未知'}`; return; }
+    note.value = `${id} 单来源采集完成：新增 ${res.inserted ?? 0} 条 · ${fmtTime(res.at ?? nowIso())}`;
+    if (f.summary.value) await f.refresh();
+    await load();
+  } catch (e) { error.value = (e as Error).message; }
+}
+
+function nowIso(): string { return new Date().toISOString(); }
+
+async function runProbes(): Promise<void> {
+  error.value = '';
+  try {
+    probeReports.value = await molensApi.adaptersProbe();
+    note.value = `只读探针完成：${probeReports.value.filter(p => p.found).length} / ${probeReports.value.length} 款发现候选数据文件`;
+  } catch (e) { error.value = (e as Error).message; }
+}
+
+onMounted(async () => {
+  await load();
+  if (props.wizardOnly) await openInitWizard();
+});
+</script>
+
+<template>
+  <div class="settings-extras">
+    <template v-if="!wizardOnly">
+    <div class="sub-tabs" role="tablist">
+      <button v-for="t in SUB_TABS" :key="t.key" class="sub-tab" :class="{ active: subTab === t.key }"
+        @click="jumpTo(t.key)">{{ t.label }}</button>
+    </div>
+    <p v-if="error" class="error">{{ error }}</p>
+    <p v-if="note" class="ok">{{ note }}</p>
+
+    <div class="pref-grid">
+      <div class="pref-item">
+        <span class="pref-label">自动采集周期</span>
+        <NSelect :value="settings?.ingestIntervalSec ?? 15" size="tiny" style="width: 92px"
+          :options="[{ label: '15 秒', value: 15 }, { label: '60 秒', value: 60 }, { label: '300 秒', value: 300 }]"
+          @update:value="(v: 15 | 60 | 300) => setPreference({ ingestIntervalSec: v })" />
+      </div>
+      <div class="pref-item">
+        <span class="pref-label">时间精度</span>
+        <NSelect :value="settings?.timePrecision ?? 'day'" size="tiny" style="width: 108px"
+          :options="[{ label: '到日', value: 'day' }, { label: '到时分', value: 'minute' }]"
+          @update:value="(v: 'day' | 'minute') => setPreference({ timePrecision: v })" />
+      </div>
+      <div class="pref-item">
+        <span class="pref-label">单价显示单位</span>
+        <NSelect :value="settings?.priceUnit ?? 'per1K'" size="tiny" style="width: 108px"
+          :options="[{ label: '每 1K', value: 'per1K' }, { label: '每百万', value: 'per1M' }]"
+          @update:value="(v: 'per1K' | 'per1M') => setPreference({ priceUnit: v })" />
+      </div>
+      <div class="pref-item">
+        <label class="pref-label"><input type="checkbox"
+          :checked="settings?.showLatency !== false"
+          @change="setPreference({ showLatency: ($event.target as HTMLInputElement).checked })" /> 显示延迟指标</label>
+      </div>
+      <div class="pref-item pref-sync">
+        <span class="pref-label">最近同步</span>
+        <span class="mono">{{ settings?.lastIngest ? `${fmtTime(settings.lastIngest.at)} · ${settings.lastIngest.ok ? `+${settings.lastIngest.inserted} 条` : '失败'}`
+          : '等待首轮采集' }}</span>
+      </div>
+    </div>
+
+    <div class="section-head">
+      <h3 class="seg-title" style="margin: 0">数据来源与能力</h3>
+      <div class="head-actions">
+        <NButton size="tiny" @click="emit('open-wizard')">初始化向导</NButton>
+        <NButton size="tiny" quaternary @click="runProbes">适配器探针</NButton>
+      </div>
+    </div>
+    <p class="note setting-hint">L1 墨桥入站 + L2 本机只读扫描（39 条预置 agent）+ L3 专用适配器 + L4 自定义来源。仅本机文件导入导出，绝不联网同步价目。</p>
+
+    <div v-if="importPreview" class="wizard-card">
+      <div class="section-head"><h4 style="margin: 0; font-size: 13px">模板导入预览（molens-pricing/v1）</h4>
+        <div class="head-actions">
+          <NSelect v-model:value="importStrategy" size="tiny" style="width: 140px"
+            :options="[{ label: '合并（跳过重复）', value: 'skip' }, { label: '覆盖重复', value: 'overwrite' }]" />
+          <NButton size="tiny" type="primary" :disabled="!importPreview.ok" @click="confirmImport">确认导入</NButton>
+          <NButton size="tiny" quaternary @click="importPreview = null; importText = ''">取消</NButton>
+        </div>
+      </div>
+      <template v-if="importPreview.ok">
+        <p class="note">共 {{ importPreview.doc?.rules.length }} 条 ·
+          {{ importStrategy === 'skip' ? (importPreview.preview?.skip.added ?? 0) : (importPreview.preview?.overwrite.added ?? 0) }} 新增，
+          {{ importStrategy === 'overwrite' ? (importPreview.preview?.overwrite.overwritten ?? 0) : 0 }} 覆盖，
+          跳过 {{ importPreview.preview?.skip.skipped ?? 0 }}</p>
+      </template>
+      <p v-else class="error">{{ (importPreview.errors ?? []).join(' | ') }}</p>
+    </div>
+
+    <div v-if="probeReports.length" class="wizard-card">
+      <h4 style="margin: 0 0 8px; font-size: 13px">P2 只读适配器探针（仅列字段名，不读取正文）</h4>
+      <div v-for="p in probeReports" :key="p.id" class="note" style="margin-bottom: 4px">
+        <b>{{ p.label }}</b> · {{ p.found ? '已发现' : '未发现' }} · {{ p.verdict }} · 字段：{{ p.sampleKeys.join(', ') || '—' }} · {{ p.note }}
+      </div>
+    </div>
+
+    <section id="sec-sources" class="anchor-section">
+      <div class="rule-form filter-bar">
+        <NInput v-model:value="sourceSearch" size="tiny" clearable placeholder="查询软件 / 状态 / 路径 / 口径说明" style="width: 300px" />
+        <span class="note">{{ filteredSources.length }} / {{ sources.length }} 个来源 · 13 款专用适配器已实现并注册</span>
+      </div>
+      <div class="table-scroll fixed-table">
+        <table class="grid sticky-table source-table">
+          <thead><tr>
+            <th class="col-idx">#</th><th class="col-name">软件</th><th class="col-status">适配状态</th>
+            <th class="col-collect">采集状态</th>
+            <th class="col-path">本机真实路径（只读）</th><th class="col-files">候选数据文件</th>
+            <th class="col-caps">能力</th><th class="col-note">口径说明</th><th class="col-op">操作</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="(s, idx) in filteredSources" :key="s.id">
+              <td class="num col-idx">{{ idx + 1 }}</td>
+              <td class="col-name">{{ s.label }}</td>
+              <td class="col-status">
+                <NTag size="tiny" :type="adapterStatus(s).type" :bordered="false">{{ adapterStatus(s).label }}</NTag>
+              </td>
+              <td class="col-collect">
+                <NTag size="tiny" :type="collectStatus(s).type" :bordered="false">{{ collectStatus(s).label }}</NTag>
+              </td>
+              <td class="mono col-path" :title="(detailMap.get(s.id)?.paths ?? s.paths).join(' ; ')">
+                {{ (detailMap.get(s.id)?.paths ?? s.paths).slice(0, 2).join(' ; ') || s.paths.join(' ; ') || '—' }}
+              </td>
+              <td class="mono col-files" :title="detailMap.get(s.id)?.files?.join(', ')">{{ detailMap.get(s.id)?.files?.join(', ') || '—' }}</td>
+              <td class="col-caps">
+                <NTag v-for="c in s.capabilities" :key="c" size="tiny" :bordered="false" style="margin-right: 3px">{{ c }}</NTag>
+                <span v-if="!s.capabilities.length" class="note">—</span>
+              </td>
+              <td class="note col-note" :title="s.note || '—'">{{ s.note || '—' }}</td>
+              <td class="col-op">
+                <NButton v-if="s.enabled || s.adapterImplemented" size="tiny" quaternary
+                  :disabled="collectStatus(s).label === '采集中'" @click="collectOne(s.id)">单采</NButton>
+                <NButton v-else-if="detailMap.get(s.id)?.paths.length && !s.noUsage" size="tiny" quaternary
+                  @click="useDetectedPath(s.label, detailMap.get(s.id)!.paths[0])">带入路径</NButton>
+                <span v-else class="note">—</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="sec-custom" class="anchor-section">
+    <h3 class="seg-title" style="margin-top: 18px">自定义来源（L4）</h3>
+    <p class="note setting-hint">只读 JSONL（字节游标消费完整行）或 JSON（数组 / events 数组，幂等入账），支持字段映射。</p>
+    <div class="rule-form">
+      <NInput v-model:value="customForm.label" size="tiny" placeholder="来源名称" style="width: 120px" />
+      <NInput v-model:value="customForm.path" size="tiny" placeholder="只读文件路径" style="width: 260px" />
+      <NSelect v-model:value="customForm.format" size="tiny" style="width: 90px"
+        :options="[{ label: 'JSONL', value: 'jsonl' }, { label: 'JSON', value: 'json' }]" />
+      <NSelect v-model:value="customForm.adapterId" size="tiny" style="width: 150px"
+        :options="[...ADAPTER_TEMPLATES]" title="选择已有适配器协议，填自己的路径即可解析；通用字段映射需自行配 mapping" />
+      <NInput v-model:value="customForm.mappingText" size="tiny" placeholder="字段映射 JSON（通用模板用）" style="width: 210px" />
+      <NButton size="tiny" type="primary" @click="addCustom">添加来源</NButton>
+    </div>
+    <div v-if="sourceDoc.custom.length" class="table-scroll fixed-table">
+      <table class="grid sticky-table">
+        <thead><tr><th class="col-idx">#</th><th>名称</th><th>格式</th><th>适配器模板</th><th>路径（只读）</th><th class="col-op">操作</th></tr></thead>
+        <tbody>
+          <tr v-for="(c, idx) in sourceDoc.custom" :key="c.id">
+            <td class="num col-idx">{{ idx + 1 }}</td>
+            <td>{{ c.label }}</td><td class="mono">{{ c.format }}</td>
+            <td>{{ c.adapterId || '通用字段映射' }}</td><td class="mono">{{ c.path }}</td>
+            <td class="col-op"><NButton size="tiny" quaternary type="error" @click="removeCustom(c.id)">删除</NButton></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    </section>
+
+    <section id="sec-pricing" class="anchor-section">
+    <div class="section-head" style="margin-top: 20px">
+      <h3 class="seg-title" style="margin: 0">本地费率表（显示单位：每 {{ unitName }} Tokens，内部按每 1K 存储）</h3>
+      <div class="head-actions">
+        <NButton size="tiny" @click="exportPricing('user')">导出用户费率</NButton>
+        <NButton size="tiny" quaternary @click="exportPricing('merged')">导出合并视图</NButton>
+        <NButton size="tiny" type="primary" @click="fileInput?.click()">导入本地模板</NButton>
+        <input ref="fileInput" type="file" accept=".json,application/json" style="display: none" @change="onImportFile" />
+      </div>
+    </div>
+    <p class="note setting-hint">reported 优先；缓存读/写、推理单价留空时回退至输入/输出单价；内置默认价目模式由顶部开关决定。</p>
+    <div class="rule-form">
+      <NSelect v-model:value="ruleForm.upstream" size="tiny" placeholder="渠道" style="width: 130px" :options="upstreamOptions" />
+      <NSelect v-model:value="ruleForm.model" size="tiny" placeholder="模型" style="width: 180px" :options="modelOptions" />
+      <NInput v-model:value="ruleForm.currency" size="tiny" placeholder="币种" style="width: 66px" />
+      <NInputNumber v-model:value="ruleForm.input" size="tiny" :placeholder="`输入/${unitName}`" :min="0" :step="0.001" style="width: 100px" />
+      <NInputNumber v-model:value="ruleForm.output" size="tiny" :placeholder="`输出/${unitName}`" :min="0" :step="0.001" style="width: 100px" />
+      <NInputNumber v-model:value="ruleForm.cacheRead" size="tiny" :placeholder="`缓存读/${unitName}（空回退）`" :min="0" :step="0.001" style="width: 145px" />
+      <NInputNumber v-model:value="ruleForm.cacheWrite" size="tiny" :placeholder="`缓存写/${unitName}（空回退）`" :min="0" :step="0.001" style="width: 145px" />
+      <NInputNumber v-model:value="ruleForm.reasoning" size="tiny" :placeholder="`推理/${unitName}（空回退）`" :min="0" :step="0.001" style="width: 130px" />
+      <NInputNumber v-model:value="ruleForm.points" size="tiny" placeholder="积分/1K（可选）" :min="0" :step="0.001" style="width: 120px" />
+      <NButton size="tiny" type="primary" @click="addRule">添加规则</NButton>
+    </div>
+
+    <div class="rule-form filter-bar">
+      <NInput v-model:value="filters.search" size="tiny" clearable placeholder="搜索模型 ID / 名称 / 渠道" style="width: 230px" />
+      <NSelect v-model:value="filters.upstream" size="tiny" clearable placeholder="全部渠道" style="width: 130px" :options="upstreamOptions" />
+      <NSelect v-model:value="filters.basis" size="tiny" style="width: 130px"
+        :options="[{ label: '全部口径', value: 'all' }, { label: 'reported', value: 'reported' }, { label: 'priced', value: 'priced' }, { label: 'estimated', value: 'estimated' }, { label: '仅缺价目', value: 'missing' }]" />
+      <NSelect v-model:value="filters.effective" size="tiny" style="width: 110px"
+        :options="[{ label: '全部生效', value: 'all' }, { label: '当前生效', value: 'active' }, { label: '已过期', value: 'expired' }]" />
+      <NSelect v-model:value="filters.sort" size="tiny" style="width: 110px"
+        :options="[{ label: '按调用量', value: 'calls' }, { label: '按模型名', value: 'model' }, { label: '按输入价', value: 'input' }]" />
+      <span class="note">{{ filteredRules.length }} 条</span>
+    </div>
+
+    <NEmpty v-if="!pagedRules.length" description="暂无匹配的费率规则（可导入模板或点「一键初始化」）" size="small" />
+    <div v-else class="table-scroll fixed-table">
+      <table class="grid sticky-table">
+        <thead><tr><th class="col-idx">#</th><th>渠道</th><th>模型</th><th>币种</th><th class="num">输入/{{ unitName }}</th>
+          <th class="num">输出/{{ unitName }}</th><th class="num">缓存读/{{ unitName }}</th><th class="num">缓存写/{{ unitName }}</th>
+          <th class="num">推理/{{ unitName }}</th><th class="num">缓存命中</th><th>生效</th><th class="col-op">操作</th></tr></thead>
+        <tbody>
+          <tr v-for="(r, idx) in pagedRules" :key="`${r.upstream}-${r.model}-${r._index}`">
+            <td class="num col-idx">{{ (rulePage - 1) * RULE_PAGE_SIZE + idx + 1 }}</td>
+            <td>{{ r.upstream }}</td><td class="mono">{{ r.model }}</td><td>{{ r.currency }}</td>
+            <td class="num mono">{{ fmtUnitPrice(r.inputPer1K) }}</td>
+            <td class="num mono">{{ fmtUnitPrice(r.outputPer1K) }}</td>
+            <td class="num mono">{{ fmtUnitPrice(r.cacheReadPer1K) }}</td>
+            <td class="num mono">{{ fmtUnitPrice(r.cacheWritePer1K) }}</td>
+            <td class="num mono">{{ fmtUnitPrice(r.reasoningPer1K) }}</td>
+            <td class="num mono">{{ cacheHitRate(r.upstream, r.model) === null ? '—' : fmtPercent(cacheHitRate(r.upstream, r.model)!) }}</td>
+            <td class="mono">{{ r.effectiveFrom || '长期' }}</td>
+            <td class="col-op"><NButton size="tiny" quaternary type="error" @click="removeRule(r._index)">删除</NButton></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div v-if="rulePages > 1" class="pager">
+      <NButton size="tiny" :disabled="rulePage <= 1" @click="rulePage--">上一页</NButton>
+      <span class="note">第 {{ rulePage }} / {{ rulePages }} 页</span>
+      <NButton size="tiny" :disabled="rulePage >= rulePages" @click="rulePage++">下一页</NButton>
+    </div>
+
+    </section>
+
+    <section id="sec-credits" class="anchor-section">
+    <h3 class="seg-title" style="margin-top: 20px">积分 / 余量（独立账本，不混入调用统计）</h3>
+    <div class="rule-form">
+      <NSelect v-model:value="credit.software" size="tiny" placeholder="软件" style="width: 150px" :options="softwareOptions" />
+      <NSelect v-model:value="credit.provider" size="tiny" placeholder="厂商/渠道" style="width: 160px" :options="upstreamOptions" />
+      <NInputNumber v-model:value="credit.balance" size="tiny" placeholder="余额" :min="0" style="width: 110px" />
+      <NInput v-model:value="credit.unit" size="tiny" placeholder="单位" style="width: 90px" />
+      <NButton size="tiny" type="primary" @click="addCredit">登记余额</NButton>
+    </div>
+    <NEmpty v-if="!credits.snapshots.length" description="暂无积分/余量记录（初始化或手动登记）" size="small" />
+    <div v-else class="table-scroll fixed-table">
+      <table class="grid sticky-table">
+        <thead><tr><th class="col-idx">#</th><th>软件</th><th>提供方</th><th class="num">余额</th><th>来源</th><th>采集时间</th></tr></thead>
+        <tbody>
+          <tr v-for="(s, idx) in credits.snapshots" :key="s.id">
+            <td class="num col-idx">{{ idx + 1 }}</td>
+            <td>{{ s.software }}</td><td>{{ s.provider }}</td>
+            <td class="num mono">{{ s.balance }} {{ s.unit }}</td>
+            <td>{{ s.source }}</td><td class="mono">{{ fmtTime(s.time) }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    </section>
+    </template>
+
+    <template v-if="wizardOnly || initDraft.length">
+      <div class="section-head">
+        <h3 class="seg-title" style="margin: 0">初始化向导</h3>
+        <NButton v-if="wizardOnly" size="tiny" @click="exportPricing('defaults')">导出默认模板</NButton>
+      </div>
+      <p class="note setting-hint">根据已采集账本自动生成费率草稿与余额登记行；这是初始化入口，不是日常配置页。仅写本地文件，不联网同步。</p>
+      <div v-if="initDraft.length" class="wizard-card">
+        <div class="section-head"><h4 style="margin: 0; font-size: 13px">初始化向导 · 费率草稿（含缓存三价）</h4>
+          <div class="head-actions"><NButton size="tiny" type="primary" @click="applyInitWizard">写入草稿</NButton>
+            <NButton size="tiny" quaternary @click="initDraft = []">取消</NButton></div>
+        </div>
+        <div class="table-scroll">
+          <table class="grid">
+            <thead><tr><th>渠道</th><th>模型</th><th class="num">调用</th><th class="num">输入/{{ unitName }}</th>
+              <th class="num">输出/{{ unitName }}</th><th class="num">缓存读/{{ unitName }}</th><th class="num">缓存写/{{ unitName }}</th><th class="num">推理/{{ unitName }}</th></tr></thead>
+            <tbody>
+              <tr v-for="d in initDraft" :key="`${d.upstream}::${d.model}`">
+                <td>{{ d.upstream }}</td><td class="mono">{{ d.model }}</td><td class="num mono">{{ d.calls }}</td>
+                <td v-for="key in ['inputPer1K','outputPer1K','cacheReadPer1K','cacheWritePer1K','reasoningPer1K']" :key="key" class="num">
+                  <NInputNumber :value="fromStored((d as unknown as Record<string, number | null | undefined>)[key])"
+                    size="tiny" :min="0" :step="0.001" style="width: 86px"
+                    @update:value="(v: number | null) => { (d as unknown as Record<string, unknown>)[key] = toStored(v); }" />
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-if="initCreditRows.length" style="margin-top: 12px; border-top: 1px solid var(--border); padding-top: 10px">
+          <div class="section-head"><h4 style="margin: 0; font-size: 13px">余额登记（只需填数字，来源已预填）</h4>
+            <NButton size="tiny" type="primary" @click="applyInitBalances">写入余额</NButton></div>
+          <div v-for="row in initCreditRows" :key="row.provider" class="rule-form" style="margin: 4px 0">
+            <span style="min-width: 140px; font-size: 12px">{{ row.provider }}</span>
+            <NInputNumber v-model:value="row.balance" size="tiny" :min="0" :step="100" style="width: 120px" />
+            <NInput v-model:value="row.unit" size="tiny" style="width: 88px" />
+          </div>
+        </div>
+      </div>
+    </template>
+  </div>
+</template>
+
+<style>
+.settings-extras .section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.settings-extras .rule-form { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 8px 0 12px; }
+.settings-extras .wizard-card { margin-top: 14px; padding: 12px 14px; border: 1px solid var(--primary); border-radius: 10px; background: var(--primary-weak); }
+.settings-extras .pref-grid { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; }
+.settings-extras .pref-item { display: flex; align-items: center; gap: 8px; }
+.settings-extras .pref-sync { margin-left: auto; font-size: 11px; }
+.settings-extras .filter-bar { margin-top: 0; }
+.settings-extras .pager { display: flex; justify-content: flex-end; align-items: center; gap: 10px; margin-top: 8px; }
+.settings-extras .sub-tabs { position: sticky; top: 0; z-index: 12; display: flex; gap: 4px; padding: 6px 0 10px; background: var(--panel-glass); border-bottom: 1px solid var(--line); margin-bottom: 14px; }
+.settings-extras .sub-tab { border: 1px solid var(--line); border-radius: 8px; padding: 5px 12px; font-size: 12px; background: var(--panel); color: var(--ink); cursor: pointer; }
+.settings-extras .sub-tab.active { background: var(--primary-weak); border-color: var(--primary); color: var(--primary); font-weight: 600; }
+.settings-extras .anchor-section { scroll-margin-top: 52px; }
+.settings-extras .fixed-table { max-height: 420px; overflow: auto; }
+.settings-extras .sticky-table { min-width: 1080px; border-collapse: separate; border-spacing: 0; }
+.settings-extras .sticky-table th, .settings-extras .sticky-table td { white-space: nowrap; }
+.settings-extras .sticky-table .col-idx { width: 44px; min-width: 44px; position: sticky; left: 0; z-index: 2; background: var(--panel2); }
+.settings-extras .sticky-table td.col-idx { background: var(--panel); }
+.settings-extras .sticky-table .col-op { width: 92px; min-width: 92px; position: sticky; right: 0; z-index: 2; background: var(--panel2); }
+.settings-extras .sticky-table td.col-op { background: var(--panel); }
+.settings-extras .sticky-table thead .col-idx,
+.settings-extras .sticky-table thead .col-name,
+.settings-extras .sticky-table thead .col-op { z-index: 5; background: var(--panel2); }
+.settings-extras .source-table { min-width: 1420px; }
+.settings-extras .source-table .col-collect { width: 104px; min-width: 104px; }
+.settings-extras .source-table .col-name { width: 130px; min-width: 130px; position: sticky; left: 44px; z-index: 2; background: var(--panel2); }
+.settings-extras .source-table td.col-name { background: var(--panel); }
+.settings-extras .source-table .col-status { width: 156px; min-width: 156px; }
+.settings-extras .source-table .col-path { width: 270px; min-width: 270px; overflow: hidden; text-overflow: ellipsis; }
+.settings-extras .source-table .col-files { width: 180px; min-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+.settings-extras .source-table .col-caps { width: 170px; min-width: 170px; }
+.settings-extras .source-table .col-note { width: 280px; min-width: 280px; overflow: hidden; text-overflow: ellipsis; }
+</style>

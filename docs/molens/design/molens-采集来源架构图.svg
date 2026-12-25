@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 820" width="1200" height="820" role="img" font-family="Microsoft YaHei, PingFang SC, sans-serif">
+<title>墨镜采集来源架构图</title>
+<desc>四层混合采集：通用入站协议、本机只读扫描器、专用适配器、自定义来源配置，经归一化与来源能力注册表进入本地账本</desc>
+<defs>
+  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#0f7b8a"/></marker>
+  <style>
+    .h{font-size:15px;font-weight:600;fill:#16222c}.t{font-size:13px;fill:#23303c}.s{font-size:11px;fill:#6b7a88}
+    .blue{font-size:11px;font-weight:600;fill:#0f7b8a}.box{fill:#fff;stroke:#d7e2e8;stroke-width:1;rx:10}
+    .layer{fill:#f2f7f9;stroke:#b9d4db;stroke-width:1;rx:8}.hi{fill:#e6f4f6;stroke:#0f7b8a;stroke-width:1.5;rx:8}
+    .line{stroke:#0f7b8a;stroke-width:1.6;fill:none;marker-end:url(#a)}
+  </style>
+</defs>
+<rect width="1200" height="820" fill="#f6f9fb"/>
+<rect width="1200" height="52" fill="#16222c"/>
+<text x="24" y="33" fill="#eaf4f6" font-size="16" font-weight="600">墨镜 MoLens · 采集来源架构</text>
+<text x="300" y="32" fill="#9fb6c1" font-size="12">通用入站 + 本机只读扫描 + 专用适配器 + 用户自定义配置</text>
+<text x="1176" y="32" fill="#9fb6c1" font-size="12" text-anchor="end">v1.0 · 2026-12-24</text>
+
+<text x="24" y="82" class="h">采集层（四层分工，非二选一）</text>
+
+<rect x="24" y="98" width="420" height="118" class="hi"/>
+<text x="40" y="122" class="blue">L1 · 通用入站协议（零代码接入）</text>
+<text x="40" y="146" class="t">inbound/&lt;source&gt;/&lt;yyyy-MM-dd&gt;.jsonl</text>
+<text x="40" y="168" class="s">字节游标 + 完整行消费 + 整行 hash 幂等</text>
+<text x="40" y="190" class="t">墨桥＝第一大上报通道（数据面通路，非 Agent）</text>
+<text x="40" y="208" class="s">createLedgerHook 落盘；墨镜只读其开关，不代写</text>
+
+<rect x="24" y="228" width="420" height="118" class="layer"/>
+<text x="40" y="252" class="blue">L2 · 本机只读扫描器（覆盖约 10 款 AI 软件）</text>
+<text x="40" y="276" class="s">可配置根目录清单 + 启发式识别 sqlite / json / jsonl</text>
+<text x="40" y="298" class="t">列出候选来源、格式与能力 → 用户勾选启用</text>
+<text x="40" y="320" class="s">默认关闭 · 绝不修改第三方文件 · 不上传扫描结果</text>
+
+<rect x="24" y="358" width="420" height="118" class="layer"/>
+<text x="40" y="382" class="blue">L3 · 专用只读适配器（特殊格式 / 差额 / 跃迁）</text>
+<text x="40" y="406" class="t">现有：mofang（累计差额）、dsh（日聚合跃迁）</text>
+<text x="40" y="428" class="t">新增：workbuddy、qoder（复用墨枢适配器路径解析）</text>
+<text x="40" y="450" class="s">可补：status / error / cost / cache / reasoning / session</text>
+
+<rect x="24" y="488" width="420" height="100" class="layer"/>
+<text x="40" y="512" class="blue">L4 · 自定义来源配置（用户零代码扩展）</text>
+<text x="40" y="536" class="t">路径 + 格式 + 字段映射 + 精度声明</text>
+<text x="40" y="558" class="s">适配零星/小众软件；不写适配器即可接入</text>
+
+<path class="line" d="M444 157 L520 157"/>
+<path class="line" d="M444 287 L520 287"/>
+<path class="line" d="M444 417 L520 417"/>
+<path class="line" d="M444 538 L520 538"/>
+
+<rect x="524" y="120" width="256" height="468" class="box"/>
+<text x="542" y="148" class="h">归一化与来源能力注册表</text>
+<line x1="542" y1="162" x2="762" y2="162" stroke="#d7e2e8"/>
+<text x="542" y="188" class="t">normalizeCallEvent（向后兼容）</text>
+<text x="542" y="212" class="s">核心字段统一，缺失记 null 不猜数</text>
+<text x="542" y="244" class="blue">sources/registry.ts</text>
+<text x="542" y="268" class="s">granularity: 单次 / 日聚合 / 累计差额</text>
+<text x="542" y="290" class="s">capabilities: latency / cost / status</text>
+<text x="542" y="312" class="s">  / cacheTokens / sessionId / calls</text>
+<text x="542" y="334" class="s">readOnly / enabled / lastCollected</text>
+<line x1="542" y1="356" x2="762" y2="356" stroke="#d7e2e8"/>
+<text x="542" y="382" class="t">三层身份不混淆</text>
+<text x="542" y="406" class="s">software  发起方软件</text>
+<text x="542" y="428" class="s">source    采集通道</text>
+<text x="542" y="450" class="s">upstream  模型渠道</text>
+<line x1="542" y1="472" x2="762" y2="472" stroke="#d7e2e8"/>
+<text x="542" y="498" class="t">口径隔离</text>
+<text x="542" y="522" class="s">混入日聚合源时如实标注</text>
+<text x="542" y="544" class="s">不同精度不混算平均延迟</text>
+<text x="542" y="568" class="s">来源筛选显示名称+能力+状态</text>
+
+<path class="line" d="M780 354 L826 354"/>
+
+<rect x="830" y="120" width="346" height="220" class="box"/>
+<text x="848" y="148" class="h">ledger.db · 调用账本（唯一真源）</text>
+<line x1="848" y1="162" x2="1158" y2="162" stroke="#d7e2e8"/>
+<text x="848" y="188" class="t">原 11 列 + ALTER TABLE 扩展</text>
+<text x="848" y="210" class="s">http_status / error_text</text>
+<text x="848" y="230" class="s">tokens_cache_read / write / reasoning</text>
+<text x="848" y="250" class="s">session_id / calls_reported</text>
+<text x="848" y="270" class="s">cost_amount / currency / basis</text>
+<text x="848" y="290" class="t">raw_payload TEXT（原始 JSON 不丢字段）</text>
+<text x="848" y="314" class="s">老数据一律 NULL，不回填假值</text>
+
+<rect x="830" y="356" width="346" height="120" class="layer"/>
+<text x="848" y="382" class="h">credit 独立账本（余额状态）</text>
+<text x="848" y="408" class="s">credit_snapshots：余额快照</text>
+<text x="848" y="430" class="s">credit_events：grant / consume / reset</text>
+<text x="848" y="452" class="s">不进 events，避免污染成功率与延迟</text>
+
+<path class="line" d="M1003 476 L1003 520"/>
+<rect x="830" y="524" width="346" height="110" class="box"/>
+<text x="848" y="550" class="h">本地只读服务与家族联动</text>
+<text x="848" y="576" class="s">/ledger/health、/ledger/summary(from,to)</text>
+<text x="848" y="598" class="s">/ledger/credits（余额 + 24h 消耗速率）</text>
+<text x="848" y="620" class="s">墨枢 quota.ts / molens-bridge.ts 消费</text>
+
+<rect x="24" y="610" width="420" height="160" class="hi"/>
+<text x="40" y="636" class="blue">墨桥定位澄清</text>
+<text x="40" y="660" class="t">墨桥 = 模型通路（数据面），不是被观测的 Agent</text>
+<text x="40" y="684" class="s">但每次转发都经 ledger-hook 写 inbound/bridge/</text>
+<text x="40" y="706" class="s">→ 是墨镜第一大上报通道，属 L1 通用入站</text>
+<text x="40" y="728" class="s">扩展上报：status / error / 完整 usage</text>
+<text x="40" y="750" class="s">不把墨桥当本机 AI 软件扫描；开关由墨桥自管</text>
+
+<text x="24" y="802" class="s">红线：永不上云 · 只读采集 · 用户显式授权 · 不猜数 · 跨产品只读不写</text>
+</svg>

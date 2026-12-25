@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 920" width="1200" height="920" role="img" font-family="Microsoft YaHei, PingFang SC, sans-serif">
+<title>墨镜用量观测重构 - 信息架构与交互原型</title>
+<desc>四页签收敛为用量单页，统一全局筛选与自动阶梯扩窗，年度按月分块热力图、分布榜单与明细联动</desc>
+<defs>
+  <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#0f7b8a"/></marker>
+  <style>
+    .t{font-size:13px;fill:#23303c}.h{font-size:15px;font-weight:600;fill:#16222c}.s{font-size:11px;fill:#6b7a88}
+    .m{font-size:18px;font-weight:600;fill:#16222c}.mono{font-family:Consolas,monospace;font-size:11px;fill:#4a5b69}
+    .box{fill:#ffffff;stroke:#d7e2e8;stroke-width:1;rx:10}.soft{fill:#f2f7f9;stroke:#d7e2e8;stroke-width:1;rx:8}
+    .pill{fill:#e6f4f6;stroke:#0f7b8a;stroke-width:1;rx:6}.cell{fill:#2aa3b5;rx:2}.cell0{fill:#e8eef2;rx:2}
+  </style>
+</defs>
+<rect width="1200" height="920" fill="#f6f9fb"/>
+<rect x="0" y="0" width="1200" height="52" fill="#16222c"/>
+<text x="24" y="33" fill="#eaf4f6" font-size="16" font-weight="600">墨镜 MoLens · 用量单页原型</text>
+<text x="250" y="32" fill="#9fb6c1" font-size="12">四页签收敛 · 全局统一筛选 · 自动扩窗 · 年度按月分块日历</text>
+<text x="1176" y="32" fill="#9fb6c1" font-size="12" text-anchor="end">v1.0 · 2026-12-24</text>
+
+<rect x="20" y="70" width="150" height="830" class="box"/>
+<text x="36" y="98" class="h">墨镜视图</text>
+<rect x="32" y="114" width="126" height="34" class="pill"/><text x="48" y="136" fill="#0f7b8a" font-size="13" font-weight="600">用量</text>
+<rect x="32" y="156" width="126" height="34" class="soft"/><text x="48" y="178" class="t">设置</text>
+<line x1="32" y1="206" x2="158" y2="206" stroke="#d7e2e8"/>
+<text x="36" y="230" class="s">原四页签收敛</text>
+<text x="36" y="250" class="s">总账 / 渠道 / 明细 / 失败</text>
+<text x="36" y="268" class="s">→ 同页分区联动</text>
+<text x="36" y="300" class="s">「失败」=</text>
+<text x="36" y="318" class="s">状态筛选「仅失败」</text>
+<text x="36" y="856" class="s">本地账本 · 不上云</text>
+
+<rect x="186" y="70" width="808" height="830" class="box"/>
+<text x="204" y="96" class="h">全局筛选条（唯一一份）</text>
+<rect x="204" y="106" width="68" height="26" class="soft"/><text x="216" y="124" class="s">今天</text>
+<rect x="278" y="106" width="72" height="26" class="pill"/><text x="290" y="124" fill="#0f7b8a" font-size="11">近 7 天</text>
+<rect x="356" y="106" width="72" height="26" class="soft"/><text x="368" y="124" class="s">近 30 天</text>
+<rect x="434" y="106" width="72" height="26" class="soft"/><text x="446" y="124" class="s">近 90 天</text>
+<rect x="512" y="106" width="76" height="26" class="soft"/><text x="524" y="124" class="s">近 180 天</text>
+<rect x="594" y="106" width="72" height="26" class="soft"/><text x="606" y="124" class="s">近 1 年</text>
+<rect x="672" y="106" width="80" height="26" class="soft"/><text x="682" y="124" class="s">自定义日期</text>
+<rect x="762" y="106" width="94" height="26" class="pill"/><text x="772" y="124" fill="#0f7b8a" font-size="11">立即采集</text>
+<rect x="204" y="142" width="180" height="24" class="soft"/><text x="214" y="159" class="s">起止日期 yyyy-MM-dd ~ …</text>
+<rect x="392" y="142" width="104" height="24" class="soft"/><text x="402" y="159" class="s">渠道 ▾</text>
+<rect x="504" y="142" width="104" height="24" class="soft"/><text x="514" y="159" class="s">接出方 ▾</text>
+<rect x="616" y="142" width="104" height="24" class="soft"/><text x="626" y="159" class="s">模型 ▾</text>
+<rect x="728" y="142" width="128" height="24" class="soft"/><text x="738" y="159" class="s">状态：全部 / 仅失败</text>
+<rect x="204" y="176" width="750" height="30" rx="6" fill="#fff8e8" stroke="#e2b96b"/>
+<text x="216" y="196" font-size="11" fill="#8a6116">7 天无数据 → 自动扩展到近 30 天 · 恢复 ｜ 阶梯 7→30→90→180→365；自定义日期优先不覆盖</text>
+
+<text x="204" y="232" class="h">KPI 行</text>
+<rect x="204" y="242" width="178" height="70" class="soft"/><text x="218" y="264" class="s">总调用</text><text x="218" y="294" class="m">1,284</text><text x="306" y="294" class="s">成功 1,240</text>
+<rect x="392" y="242" width="178" height="70" class="soft"/><text x="406" y="264" class="s">成功率</text><text x="406" y="294" class="m">96.6%</text><text x="490" y="294" class="s">失败 44</text>
+<rect x="580" y="242" width="178" height="70" class="soft"/><text x="594" y="264" class="s">Tokens</text><text x="594" y="294" class="m">24.8M</text><text x="680" y="294" class="s">输入/输出/缓存</text>
+<rect x="768" y="242" width="186" height="70" class="soft"/><text x="782" y="264" class="s">P95 / 成本 / 余量</text><text x="782" y="294" class="m">1.8s</text><text x="836" y="294" class="s">成本缺价目 N 条</text>
+
+<text x="204" y="344" class="h">活跃日历 · 按月分块（完整自然年，2022-11-30 ~ 当前年）</text>
+<text x="204" y="362" class="s">年份切换 ‹ 2026 › ｜ 到 2022 年拦截 ｜ 块头=月份+当月合计 ｜ 点日/周/月 → 收窄全局窗口</text>
+<g id="monthBlocks">
+  <g transform="translate(204,374)"><rect width="178" height="96" class="soft"/><text x="10" y="20" class="mono">2026-01  128</text><rect x="10" y="30" width="18" height="10" class="cell0"/><rect x="30" y="30" width="18" height="10" class="cell"/><rect x="50" y="30" width="18" height="10" class="cell0"/><rect x="70" y="30" width="18" height="10" class="cell"/><rect x="10" y="44" width="18" height="10" class="cell"/><rect x="30" y="44" width="18" height="10" class="cell0"/><rect x="50" y="44" width="18" height="10" class="cell"/><rect x="70" y="44" width="18" height="10" class="cell"/><rect x="10" y="58" width="18" height="10" class="cell0"/><rect x="30" y="58" width="18" height="10" class="cell"/><rect x="50" y="58" width="18" height="10" class="cell"/><rect x="70" y="58" width="18" height="10" class="cell0"/><rect x="10" y="72" width="18" height="10" class="cell"/><rect x="30" y="72" width="18" height="10" class="cell0"/><rect x="50" y="72" width="18" height="10" class="cell0"/><rect x="70" y="72" width="18" height="10" class="cell"/></g>
+  <g transform="translate(392,374)"><rect width="178" height="96" class="soft"/><text x="10" y="20" class="mono">2026-02  96</text><rect x="10" y="30" width="18" height="10" class="cell0"/><rect x="30" y="30" width="18" height="10" class="cell0"/><rect x="50" y="30" width="18" height="10" class="cell"/><rect x="70" y="30" width="18" height="10" class="cell"/><rect x="10" y="44" width="18" height="10" class="cell"/><rect x="30" y="44" width="18" height="10" class="cell"/><rect x="50" y="44" width="18" height="10" class="cell0"/><rect x="70" y="44" width="18" height="10" class="cell0"/><rect x="10" y="58" width="18" height="10" class="cell"/><rect x="30" y="58" width="18" height="10" class="cell0"/><rect x="50" y="58" width="18" height="10" class="cell"/><rect x="70" y="58" width="18" height="10" class="cell"/></g>
+  <g transform="translate(580,374)"><rect width="178" height="96" class="soft"/><text x="10" y="20" class="mono">2026-03  143</text><rect x="10" y="30" width="18" height="10" class="cell"/><rect x="30" y="30" width="18" height="10" class="cell"/><rect x="50" y="30" width="18" height="10" class="cell0"/><rect x="70" y="30" width="18" height="10" class="cell"/><rect x="10" y="44" width="18" height="10" class="cell0"/><rect x="30" y="44" width="18" height="10" class="cell"/><rect x="50" y="44" width="18" height="10" class="cell"/><rect x="70" y="44" width="18" height="10" class="cell"/><rect x="10" y="58" width="18" height="10" class="cell"/><rect x="30" y="58" width="18" height="10" class="cell"/><rect x="50" y="58" width="18" height="10" class="cell0"/><rect x="70" y="58" width="18" height="10" class="cell"/></g>
+  <g transform="translate(768,374)"><rect width="186" height="96" class="soft"/><text x="10" y="20" class="mono">2026-04  172</text><rect x="10" y="30" width="18" height="10" class="cell"/><rect x="30" y="30" width="18" height="10" class="cell"/><rect x="50" y="30" width="18" height="10" class="cell"/><rect x="70" y="30" width="18" height="10" class="cell0"/><rect x="10" y="44" width="18" height="10" class="cell"/><rect x="30" y="44" width="18" height="10" class="cell0"/><rect x="50" y="44" width="18" height="10" class="cell"/><rect x="70" y="44" width="18" height="10" class="cell"/><rect x="10" y="58" width="18" height="10" class="cell"/><rect x="30" y="58" width="18" height="10" class="cell"/><rect x="50" y="58" width="18" height="10" class="cell"/><rect x="70" y="58" width="18" height="10" class="cell"/></g>
+  <g transform="translate(204,480)"><rect width="178" height="96" class="soft"/><text x="10" y="20" class="mono">… 至 2026-12</text><text x="10" y="52" class="s">共 12 个月块</text><text x="10" y="72" class="s">4×3 自适应换行</text></g>
+  <g transform="translate(392,480)"><rect width="178" height="96" class="soft"/><text x="10" y="20" class="mono">月份边界</text><text x="10" y="50" class="s">块间距 12px + 标题</text><text x="10" y="70" class="s">不再挤连续网格</text></g>
+  <g transform="translate(580,480)"><rect width="178" height="96" class="soft"/><text x="10" y="20" class="mono">两档密度</text><text x="10" y="50" class="s">年总览 12 块</text><text x="10" y="70" class="s">按月放大 7×5 日历</text></g>
+  <g transform="translate(768,480)"><rect width="186" height="96" class="soft"/><text x="10" y="20" class="mono">口径区分</text><text x="10" y="50" class="s">自然年 2026-01-01~12-31</text><text x="10" y="70" class="s">滚动近 1 年 = 前 365×24h</text></g>
+</g>
+
+<text x="204" y="606" class="h">分布榜单（同一数据源四维切换 · 点行下钻）</text>
+<rect x="204" y="616" width="750" height="112" class="soft"/>
+<rect x="216" y="626" width="66" height="22" class="pill"/><text x="224" y="642" fill="#0f7b8a" font-size="11">按模型</text>
+<rect x="288" y="626" width="66" height="22" class="soft"/><text x="296" y="642" class="s">按渠道</text>
+<rect x="360" y="626" width="78" height="22" class="soft"/><text x="368" y="642" class="s">按接出方</text>
+<rect x="444" y="626" width="56" height="22" class="soft"/><text x="452" y="642" class="s">按日</text>
+<line x1="216" y1="658" x2="942" y2="658" stroke="#d7e2e8"/>
+<text x="220" y="676" class="s">模型 / 渠道</text><text x="520" y="676" class="s">调用</text><text x="620" y="676" class="s">成功率</text><text x="720" y="676" class="s">Tokens</text><text x="840" y="676" class="s">P95 / 成本</text>
+<text x="220" y="700" class="mono">hy4-flash</text><text x="520" y="700" class="mono">3,421</text><text x="620" y="700" class="mono">95.5%</text><text x="720" y="700" class="mono">68.2M</text><text x="840" y="700" class="mono">1.2s · reported</text>
+<text x="220" y="720" class="mono">glm-5.4</text><text x="520" y="720" class="mono">1,187</text><text x="620" y="720" class="mono">97.3%</text><text x="720" y="720" class="mono">25.9M</text><text x="840" y="720" class="mono">1.9s · priced</text>
+
+<text x="204" y="758" class="h">调用明细（同页底部 · 全局筛选联动）</text>
+<rect x="204" y="768" width="750" height="118" class="soft"/>
+<text x="216" y="790" class="s">时间</text><text x="340" y="790" class="s">来源/发起方</text><text x="470" y="790" class="s">渠道 · 模型</text><text x="660" y="790" class="s">状态 · HTTP</text><text x="790" y="790" class="s">Tokens 细分 · 延迟</text>
+<line x1="216" y1="800" x2="942" y2="800" stroke="#d7e2e8"/>
+<text x="216" y="822" class="mono">12-24 15:41:08</text><text x="340" y="822" class="mono">bridge / mofang</text><text x="470" y="822" class="mono">TokenHub · hy4</text><text x="660" y="822" class="mono">成功 200</text><text x="790" y="822" class="mono">1.2K/0.8K · 1.1s</text>
+<text x="216" y="846" class="mono">12-24 15:39:51</text><text x="340" y="846" class="mono">dsh / dsh</text><text x="470" y="846" class="mono">SN · deepseek</text><text x="660" y="846" fill="#c94a4a" font-size="11" font-family="Consolas">失败 429 ratelimit</text><text x="790" y="846" class="mono">— · 0.9s</text>
+<text x="216" y="870" class="s">失败行可展开错误原文；缓存读/写、推理 token、session_id 按来源能力显示，缺则「—」</text>
+
+<rect x="1010" y="70" width="170" height="830" class="box"/>
+<text x="1026" y="98" class="h">账本速览</text>
+<text x="1026" y="130" class="s">账本事件</text><text x="1164" y="130" class="mono" text-anchor="end">1,284</text>
+<text x="1026" y="158" class="s">来源通道</text><text x="1164" y="158" class="mono" text-anchor="end">3 + 扫描</text>
+<text x="1026" y="186" class="s">能力声明</text><text x="1164" y="186" class="mono" text-anchor="end">见注册表</text>
+<line x1="1026" y1="206" x2="1164" y2="206" stroke="#d7e2e8"/>
+<text x="1026" y="232" class="h">口径与来源卡</text>
+<text x="1026" y="256" class="s">bridge：单次·延迟·状态码</text>
+<text x="1026" y="278" class="s">mofang：累计差额·会话</text>
+<text x="1026" y="300" class="s">dsh：日聚合·含真实 cost</text>
+<text x="1026" y="322" class="s">workbuddy/qoder：待接入</text>
+<line x1="1026" y1="346" x2="1164" y2="346" stroke="#d7e2e8"/>
+<text x="1026" y="372" class="h">余量 / 积分</text>
+<text x="1026" y="396" class="s">余额快照按来源展示</text>
+<text x="1026" y="416" class="s">采集时间 + 来源标注</text>
+<text x="1026" y="436" class="s">过期标灰，不混算</text>
+<text x="1026" y="856" class="s">三态主题 · 家族同款</text>
+</svg>
