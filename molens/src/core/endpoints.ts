@@ -7,7 +7,7 @@ import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { acquireProcessLock, atomicWrite, FamilyError, bearerOf, tokenEquals, envelope, newToken } from '@mofamily/kernel';
-import type { Ledger } from './ledger.ts';
+import type { Ledger, SummaryOptions } from './ledger.ts';
 
 export interface EndpointHandle {
   port: number;
@@ -39,13 +39,30 @@ function clampInt(value: string | null, fallback: number, min: number, max: numb
   return Math.min(max, Math.max(min, n));
 }
 
+function asDay(value: string | null): string | undefined {
+  return value && (/^\d{4}-\d{2}-\d{2}$/.test(value) || /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value)) ? value : undefined;
+}
+
 /** 路由：GET only；query 解析在 handler 内做。返回 payload 交信封包装。 */
 function route(ledger: Ledger, pathname: string, query: URLSearchParams): Record<string, unknown> {
   if (pathname === '/ledger/health') {
     return ledger.health(clampInt(query.get('windowHours'), 24, 1, 24 * 365)) as unknown as Record<string, unknown>;
   }
   if (pathname === '/ledger/summary') {
-    return ledger.summary(clampInt(query.get('days'), 7, 1, 3650)) as unknown as Record<string, unknown>;
+    const opts: SummaryOptions = {
+      days: clampInt(query.get('days'), 7, 0, 3650),
+      from: asDay(query.get('from')),
+      to: asDay(query.get('to')),
+      upstream: query.get('upstream') || undefined,
+      software: query.get('software') || undefined,
+      model: query.get('model') || undefined,
+      source: query.get('source') || undefined,
+      status: query.get('status') === 'ok' || query.get('status') === 'failed' ? query.get('status') as 'ok' | 'failed' : 'all',
+    };
+    return ledger.summary(opts) as unknown as Record<string, unknown>;
+  }
+  if (pathname === '/ledger/credits') {
+    return { snapshots: ledger.creditSnapshots(), events: ledger.creditEvents(clampInt(query.get('limit'), 200, 1, 1000)) };
   }
   throw new FamilyError(`未知端点：${pathname}`, 404, 'not_found');
 }

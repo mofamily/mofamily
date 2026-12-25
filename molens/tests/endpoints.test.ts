@@ -72,6 +72,11 @@ test('端点：health/summary 载荷正确 + 鉴权/方法/路由错误映射', 
     assert.equal(summaryJson.payload.calls, 2);
     assert.equal(summaryJson.payload.byUpstream.length, 1);
 
+    const allRes = await fetch(`${base}/ledger/summary?days=0`, { headers: auth });
+    const allJson = await allRes.json() as { payload: { calls: number } };
+    assert.equal(allRes.status, 200);
+    assert.equal(allJson.payload.calls, 2, 'days=0 表示全量，不被钳成 1 天');
+
     const noAuth = await fetch(`${base}/ledger/health`);
     assert.equal(noAuth.status, 401);
     assert.equal(((await noAuth.json()) as { payload: { error: { code: string } } }).payload.error.code, 'unauthorized');

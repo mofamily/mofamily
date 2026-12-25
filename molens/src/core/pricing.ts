@@ -1,0 +1,241 @@
+// 计量与计费策略模式（2026-12-24 重构）：算什么（MetricStrategy）与怎么算（PricingStrategy）解耦。
+// 本地费率表 pricing.json 按 upstream + model + 生效期 + 可选 software 配置，禁联网调价；
+// 金额必带 basis（reported / priced / estimated），无价目输出 null 并单列缺价目计数，不猜数。
+
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { atomicWrite } from '@mofamily/kernel';
+import type { EventRow } from './ledger.ts';
+
+export type CostBasis = 'reported' | 'priced' | 'estimated';
+export type MetricKind = 'tokens' | 'cost' | 'points' | 'calls' | 'custom';
+
+export interface PriceRule {
+  upstream: string;
+  model: string;
+  software?: string;
+  effectiveFrom?: string;
+  effectiveTo?: string;
+  currency: string;
+  inputPer1K: number;
+  outputPer1K: number;
+  cacheReadPer1K?: number;
+  cacheWritePer1K?: number;
+  reasoningPer1K?: number;
+  pointsPer1K?: number;
+}
+
+export interface PricingDoc {
+  version: number;
+  rules: PriceRule[];
+}
+
+export interface MetricResult {
+  amount: number | null;
+  currency: string | null;
+  basis: CostBasis | null;
+  priceVersion: string | null;
+  strategy: string;
+}
+
+export interface PricingStrategy {
+  readonly name: string;
+  compute(row: EventRow, rule: PriceRule | null, docVersion: number): MetricResult | null;
+}
+
+export interface MetricStrategy {
+  readonly kind: MetricKind;
+  label: string;
+  value(rows: EventRow[]): number;
+}
+
+export const METRIC_STRATEGIES: Record<MetricKind, MetricStrategy> = {
+  tokens: {
+    kind: 'tokens', label: 'Tokens',
+    value: rows => rows.reduce((sum, r) => sum + (r.tokens_in ?? 0) + (r.tokens_out ?? 0), 0),
+  },
+  cost: {
+    kind: 'cost', label: '成本',
+    value: rows => rows.reduce((sum, r) => sum + (r.cost_amount ?? 0), 0),
+  },
+  points: {
+    kind: 'points', label: '积分',
+    value: rows => rows.reduce((sum, r) => sum + (r.cost_amount ?? 0), 0),
+  },
+  calls: {
+    kind: 'calls', label: '调用次数',
+    value: rows => rows.length,
+  },
+  custom: {
+    kind: 'custom', label: '自定义',
+    value: rows => rows.length,
+  },
+};
+
+export class ReportedPricing implements PricingStrategy {
+  readonly name = 'reported';
+  compute(row: EventRow): MetricResult | null {
+    if (row.cost_amount === null) return null;
+    return { amount: row.cost_amount, currency: row.cost_currency, basis: 'reported', priceVersion: null, strategy: this.name };
+  }
+}
+
+function computeByRule(row: EventRow, rule: PriceRule, basis: CostBasis, docVersion: number): MetricResult | null {
+  const hasTokens = row.tokens_in !== null || row.tokens_out !== null;
+  if (!hasTokens) return null;
+  const input = row.tokens_in ?? 0;
+  const output = row.tokens_out ?? 0;
+  const cacheRead = row.tokens_cache_read ?? 0;
+  const cacheWrite = row.tokens_cache_write ?? 0;
+  const reasoning = row.tokens_reasoning ?? 0;
+  const billableInput = Math.max(0, input - cacheRead - cacheWrite);
+  const amount =
+    (billableInput / 1000) * rule.inputPer1K +
+    (cacheRead / 1000) * (rule.cacheReadPer1K ?? rule.inputPer1K) +
+    (cacheWrite / 1000) * (rule.cacheWritePer1K ?? rule.inputPer1K) +
+    (output / 1000) * rule.outputPer1K +
+    (reasoning / 1000) * (rule.reasoningPer1K ?? rule.outputPer1K);
+  return {
+    amount: Math.round(amount * 1_000_000) / 1_000_000,
+    currency: rule.currency,
+    basis,
+    priceVersion: `v${docVersion}`,
+    strategy: basis === 'priced' ? 'TablePricing' : 'PointsRulePricing',
+  };
+}
+
+export class TablePricing implements PricingStrategy {
+  readonly name = 'TablePricing';
+  compute(row: EventRow, rule: PriceRule | null, docVersion: number): MetricResult | null {
+    if (!rule) return null;
+    return computeByRule(row, rule, 'priced', docVersion);
+  }
+}
+
+export class PointsRulePricing implements PricingStrategy {
+  readonly name = 'PointsRulePricing';
+  compute(row: EventRow, rule: PriceRule | null, docVersion: number): MetricResult | null {
+    if (!rule || rule.pointsPer1K === undefined) return null;
+    const tokens = (row.tokens_in ?? 0) + (row.tokens_out ?? 0);
+    return {
+      amount: Math.round((tokens / 1000) * rule.pointsPer1K * 1_000_000) / 1_000_000,
+      currency: 'points',
+      basis: 'estimated',
+      priceVersion: `v${docVersion}`,
+      strategy: this.name,
+    };
+  }
+}
+
+export class EstimatedPricing implements PricingStrategy {
+  readonly name = 'EstimatedPricing';
+  compute(row: EventRow, rule: PriceRule | null, docVersion: number): MetricResult | null {
+    if (!rule || row.tokens_in === null || row.tokens_out === null) return null;
+    return computeByRule(row, rule, 'estimated', docVersion);
+  }
+}
+
+export class NonePricing implements PricingStrategy {
+  readonly name = 'NonePricing';
+  compute(): MetricResult | null { return null; }
+}
+
+export const DEFAULT_STRATEGY_CHAIN: PricingStrategy[] = [
+  new ReportedPricing(),
+  new TablePricing(),
+  new NonePricing(),
+];
+
+export function pricingFileOf(dataDir: string): string {
+  return path.join(dataDir, 'pricing.json');
+}
+
+export function emptyPricingDoc(): PricingDoc {
+  return { version: 1, rules: [] };
+}
+
+export async function loadPricing(dataDir: string): Promise<PricingDoc> {
+  const raw = await fs.readFile(pricingFileOf(dataDir), 'utf8').catch(() => '');
+  if (!raw.trim()) return emptyPricingDoc();
+  try {
+    const parsed = JSON.parse(raw) as Partial<PricingDoc>;
+    if (parsed && Array.isArray(parsed.rules)) {
+      return {
+        version: typeof parsed.version === 'number' && parsed.version > 0 ? parsed.version : 1,
+        rules: parsed.rules.filter(r => r && typeof r.upstream === 'string' && typeof r.model === 'string'
+          && Number.isFinite(r.inputPer1K) && Number.isFinite(r.outputPer1K)),
+      };
+    }
+  } catch { /* 坏配置回落空规则，不阻塞启动 */ }
+  return emptyPricingDoc();
+}
+
+export async function savePricing(dataDir: string, doc: PricingDoc): Promise<PricingDoc> {
+  const clean: PricingDoc = {
+    version: typeof doc.version === 'number' && doc.version > 0 ? Math.round(doc.version) : 1,
+    rules: Array.isArray(doc.rules) ? doc.rules.filter(r => r && typeof r.upstream === 'string' && typeof r.model === 'string') : [],
+  };
+  await atomicWrite(pricingFileOf(dataDir), JSON.stringify(clean, null, 2));
+  return clean;
+}
+
+function scoreRule(rule: PriceRule): number {
+  const modelScore = rule.model === '*' || (rule.model.startsWith('*') && rule.model.endsWith('*')) ? 0 : 1;
+  return (rule.software ? 4 : 0) + (rule.upstream === '*' ? 0 : 2) + modelScore;
+}
+
+function matchModel(pattern: string, model: string): boolean {
+  if (pattern === '*') return true;
+  if (pattern.startsWith('*') && pattern.endsWith('*')) return model.includes(pattern.slice(1, -1));
+  return pattern === model;
+}
+
+/** 精确规则优先（software > 精确 upstream/model > 通配），再按生效时间过滤。 */
+export function findRule(doc: PricingDoc, row: EventRow, when = new Date()): PriceRule | null {
+  const at = when.getTime();
+  const matches = doc.rules.filter(rule => {
+    if (rule.upstream !== '*' && rule.upstream !== row.upstream) return false;
+    if (!matchModel(rule.model, row.model)) return false;
+    if (rule.software && rule.software !== row.software) return false;
+    if (rule.effectiveFrom && Date.parse(rule.effectiveFrom) > at) return false;
+    if (rule.effectiveTo && Date.parse(rule.effectiveTo) < at) return false;
+    return true;
+  });
+  matches.sort((a, b) => scoreRule(b) - scoreRule(a)
+    || (b.effectiveFrom || '9999-12-31').localeCompare(a.effectiveFrom || '9999-12-31'));
+  return matches[0] ?? null;
+}
+
+/** 按策略链求一条事件的计量结果：reported 优先，再按指定策略，最后 none。 */
+export function evaluatePricing(
+  row: EventRow,
+  doc: PricingDoc,
+  chain: PricingStrategy[] = DEFAULT_STRATEGY_CHAIN,
+  when = new Date(),
+): MetricResult | null {
+  const rule = findRule(doc, row, when);
+  for (const strategy of chain) {
+    const result = strategy.compute(row, rule, doc.version);
+    if (result) return result;
+  }
+  return null;
+}
+
+/** 为没有成本的事件套用策略计算（不覆盖上游 reported 值）。 */
+export function applyPricingToRows(
+  rows: EventRow[],
+  doc: PricingDoc,
+  chain: PricingStrategy[] = DEFAULT_STRATEGY_CHAIN,
+  when = new Date(),
+): { rows: EventRow[]; priced: number; missingCost: number } {
+  let priced = 0;
+  let missingCost = 0;
+  const out = rows.map(row => {
+    if (row.cost_amount !== null) return row;
+    const result = evaluatePricing(row, doc, chain, when);
+    if (!result) { missingCost++; return row; }
+    priced++;
+    return { ...row, cost_amount: result.amount, cost_currency: result.currency, cost_basis: result.basis };
+  });
+  return { rows: out, priced, missingCost };
+}

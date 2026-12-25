@@ -79,7 +79,8 @@ test('聚合：成功率 / 分位数 / 缺失 token 计数 / 四维分组', asyn
   assert.equal(atomcode?.successRate, 0.5);
   assert.equal(summary.bySoftware.length, 1, '接出方维度');
   assert.equal(summary.byModel.length, 1, '模型维度');
-  assert.equal(summary.byDay.length, 1, '同一天归入一日');
+  assert.equal(summary.byDay.filter(d => d.calls > 0).length, 1, '同一天归入一日（补零日不计入有调用天）');
+  assert.equal(summary.byDay.find(d => d.calls > 0)?.calls, 4, '当天 4 次调用');
   ledger.close();
 });
 

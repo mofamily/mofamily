@@ -87,7 +87,7 @@ export function parseLine(line: string): CallEvent | null {
     if (typeof record.model !== 'string' || !record.model) return null;
     if (typeof record.upstream !== 'string' || !record.upstream) return null;
     if (typeof record.time !== 'string' || Number.isNaN(new Date(record.time).getTime())) return null;
-    return normalizeCallEvent(record);
+    return normalizeCallEvent({ ...record, rawPayload: line });
   } catch {
     return null;
   }
