@@ -6,14 +6,15 @@
 //     tokensIn = input + cacheRead + cacheWrite（缓存属输入侧真实消耗）
 //     tokensOut = output + reasoning（推理属输出侧真实消耗）
 //     time = 该日本地零点（账本按 localDay 分组自然归到当天）；latencyMs=null（日聚合无延迟）；
-//     ok=true（usage 只记成功调用）；cost 丢弃（CallEvent 无此字段，不猜数——mofang 同款）。
+//     ok=true（usage 只记成功调用）；2026-12-24 起保留 cost / calls / cache / reasoning 扩展字段
+//     （币种上游未给一律 null，cost_basis=reported，不猜数）。
 //   增量策略（与 mofang 源不同——days 是真历史聚合，**回填合理**）：
 //     新键（date::provider::model 首见）→ 立即入账（历史日期一次性补齐真实账目）；
 //     已有键值变大（当日持续写入）→ 差额入账；值不变 → 跳过。
 //   快照 state（dsh-state.json）：与墨坊源同模式——丢 state 即重新全量入账，
 //     幂等键（整行内容 hash）保证不重复（同值行 hash 相同被 INSERT OR IGNORE 挡住）。
-//   语义偏差（如实文档化）：CallEvent 无"次数"字段——DSH 渠道的调用数 = 日聚合事件数，
-//     非真实调用次数（token 总量准确是核心价值；schema 不为此扩字段）。
+//   语义偏差（如实文档化）：日聚合行的 calls 记入 calls_reported 扩展字段；若仅凭事件条数算调用数
+//     仍是日聚合事件数而非真实调用次数（展示层按来源能力标注口径）。
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -48,6 +49,7 @@ export interface DshUsageRow {
   cacheWriteTokens: number;
   reasoningTokens: number;
   calls: number;
+  cost: number;
 }
 
 /** 读 usage-ledger.json 全量日聚合行（坏文件/缺文件返回空数组——DSH 没装是常态）。 */
@@ -83,6 +85,7 @@ export async function readDshUsage(ledgerFile: string): Promise<DshUsageRow[]> {
           cacheWriteTokens: num(u.cacheWriteTokens),
           reasoningTokens: num(u.reasoningTokens),
           calls: num(u.calls),
+          cost: num(u.cost),
         });
       }
     }
@@ -103,13 +106,14 @@ export interface DshIngestResult {
 interface DshState {
   version: number;
   /** `date::provider::model` → 上次见到的聚合值（tokens 按 in/out 两侧合并存）。 */
-  rows: Record<string, { i: number; o: number; c: number }>;
+  rows: Record<string, { i: number; o: number; c: number; cost?: number }>;
 }
 
 /** 日聚合行 → CallEvent。tokensIn/Out 按输入/输出侧合并（见文件头映射说明）。
  *  transition：累计值跃迁描述（如 `1200->1800/300->450`），作为幂等键的一部分——
- *  DSH 的 time 固定为当日正午，同日两次相同增量若不带跃迁会被 hash 误判为重放而丢账。 */
-export function dshRowToEvent(row: DshUsageRow, tokensIn: number, tokensOut: number, transition?: string): CallEvent {
+ *  DSH 的 time 固定为当日正午，同日两次相同增量若不带跃迁会被 hash 误判为重放而丢账。
+ *  2026-12-24：保留上游已提供的 cost / calls / cache / reasoning 字段，不猜币种。 */
+export function dshRowToEvent(row: DshUsageRow, tokensIn: number, tokensOut: number, transition?: string, costAmount?: number): CallEvent {
   return {
     dedupeKey: transition ?? null,
     software: 'dsh',
@@ -122,6 +126,13 @@ export function dshRowToEvent(row: DshUsageRow, tokensIn: number, tokensOut: num
     time: isValidDate(row.date) ? new Date(`${row.date}T12:00:00`).toISOString() : new Date().toISOString(), // F7 修复：畸形日期键不抛 Invalid Date，回退当前时间
     category: null,
     source: 'dsh',
+    tokensCacheRead: row.cacheReadTokens,
+    tokensCacheWrite: row.cacheWriteTokens,
+    tokensReasoning: row.reasoningTokens,
+    callsReported: row.calls,
+    costAmount: costAmount ?? null,
+    costBasis: costAmount !== undefined && costAmount !== null ? 'reported' : null,
+    rawPayload: JSON.stringify(row),
     schema_version: 1,
   };
 }
@@ -150,16 +161,18 @@ export async function ingestDsh(opts: { dataDir: string; ledger: Ledger; ledgerF
     const key = `${row.date}::${row.provider}::${row.model}`;
     const totalIn = row.inputTokens + row.cacheReadTokens + row.cacheWriteTokens;
     const totalOut = row.outputTokens + row.reasoningTokens;
-    nextState[key] = { i: totalIn, o: totalOut, c: row.calls };
+    nextState[key] = { i: totalIn, o: totalOut, c: row.calls, cost: row.cost };
     const prev = state.rows[key];
     if (prev) {
       const dIn = totalIn - prev.i;
       const dOut = totalOut - prev.o;
+      const dCost = row.cost - (prev.cost ?? 0);
       if (dIn <= 0 && dOut <= 0) continue; // 无变化（纯成本刷新/重复读）不造假事件
       if (dIn < 0 || dOut < 0) continue; // F1 修复：负差额（修订历史下调）不造事件，只推进快照
-      events.push(dshRowToEvent(row, dIn, dOut, `${prev.i}->${totalIn}/${prev.o}->${totalOut}`)); // 当日增量差额
+      const deltaCost = dCost > 0 ? dCost : undefined;
+      events.push(dshRowToEvent(row, dIn, dOut, `${prev.i}->${totalIn}/${prev.o}->${totalOut}/cost:${prev.cost ?? 0}->${row.cost}`, deltaCost)); // 当日增量差额
     } else {
-      events.push(dshRowToEvent(row, totalIn, totalOut, `init:${totalIn}/${totalOut}`)); // 新键：当日全量入账（含历史回填）
+      events.push(dshRowToEvent(row, totalIn, totalOut, `init:${totalIn}/${totalOut}`, row.cost > 0 ? row.cost : undefined)); // 新键：当日全量入账（含历史回填）
     }
   }
 

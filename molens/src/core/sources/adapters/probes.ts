@@ -1,0 +1,92 @@
+// P2 适配器只读探针（Codex / Qoder / AtomCode）：只列路径、文件名与 JSON 顶层键名，
+// 不读取消息正文、不打印凭据、不臆造 usage 映射；实测通过后才编写专用适配器。
+
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+export interface ProbeReport {
+  id: string;
+  label: string;
+  found: boolean;
+  paths: string[];
+  sampleKeys: string[];
+  verdict: 'implemented' | 'ready' | 'needs-mapping' | 'empty';
+  note: string;
+}
+
+async function sampleJsonKeys(file: string, maxLines = 10): Promise<string[]> {
+  const text = await fs.readFile(file, 'utf8').catch(() => '');
+  if (!text) return [];
+  const keys = new Set<string>();
+  for (const line of text.split('\n').slice(0, maxLines)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const obj = JSON.parse(trimmed) as unknown;
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        for (const k of Object.keys(obj as Record<string, unknown>)) keys.add(k);
+      }
+    } catch { /* 非 JSON 行跳过 */ }
+  }
+  return [...keys];
+}
+
+async function firstFileIn(dir: string, predicate: (name: string) => boolean): Promise<string | null> {
+  const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const e of entries) {
+    if (e.isFile() && predicate(e.name)) return path.join(dir, e.name);
+  }
+  return null;
+}
+
+export async function probeAdapters(env: NodeJS.ProcessEnv = process.env): Promise<ProbeReport[]> {
+  const home = os.homedir();
+  const appData = env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  const reports: ProbeReport[] = [];
+
+  // Codex：优先 sessions/*.jsonl，其次 logs_2.sqlite
+  const codexSessions = path.join(home, '.codex', 'sessions');
+  const codexFile = await firstFileIn(codexSessions, n => n.endsWith('.jsonl'));
+  reports.push({
+    id: 'codex', label: 'Codex', found: Boolean(codexFile),
+    paths: [codexSessions],
+    sampleKeys: codexFile ? await sampleJsonKeys(codexFile) : [],
+    verdict: codexFile ? 'implemented' : 'ready',
+    note: codexFile ? '已实现精确 usage 适配器（含缓存读/写与推理 token）' : '已实现适配器；本机暂无 sessions/*.jsonl（logs_2.sqlite 为运行日志）',
+  });
+
+  // Qoder：权益状态 json + logs
+  const qoderEquity = path.join(appData, 'Qoder', 'User', 'aicoding-usage-equity-notice-state.json');
+  const qoderRaw = await fs.readFile(qoderEquity, 'utf8').catch(() => '');
+  let qoderKeys: string[] = [];
+  try {
+    const parsed = JSON.parse(qoderRaw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) qoderKeys = Object.keys(parsed as Record<string, unknown>);
+  } catch { /* 非 JSON */ }
+  reports.push({
+    id: 'qoder', label: 'Qoder', found: Boolean(qoderRaw),
+    paths: [qoderEquity, path.join(home, '.qoder', 'logs')],
+    sampleKeys: qoderKeys,
+    verdict: 'implemented',
+    note: '已实现只读诊断适配器：本机无 token 用量字段，不造 token 事件、不猜数',
+  });
+
+  // AtomCode：datalog/data-*/*.jsonl
+  const atomRoot = path.join(home, '.atomcode', 'datalog');
+  const dirs = await fs.readdir(atomRoot, { withFileTypes: true }).catch(() => []);
+  let atomFile: string | null = null;
+  for (const d of dirs.filter(x => x.name.startsWith('bill-'))) {
+    atomFile = await firstFileIn(path.join(atomRoot, d.name), n => n.endsWith('.jsonl'));
+    if (atomFile) break;
+  }
+  reports.push({
+    id: 'atomcode', label: 'AtomCode', found: Boolean(atomFile),
+    paths: [atomRoot],
+    sampleKeys: atomFile ? await sampleJsonKeys(atomFile) : [],
+    verdict: atomFile ? 'implemented' : 'ready',
+    note: atomFile ? '已实现 estimated_tokens 估算差额适配器（非精确 API usage，已如实标注）' : '已实现适配器；本机暂无 bill-*/*.jsonl',
+  });
+
+  return reports;
+}

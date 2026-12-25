@@ -141,6 +141,8 @@ export async function ingestMofang(opts: { dataDir: string; ledger: Ledger; dbFi
       time: row.updatedAt,
       category: null,
       source: 'mofang',
+      sessionId: row.sessionId,
+      rawPayload: JSON.stringify({ sessionId: row.sessionId, promptTokens: row.promptTokens, completionTokens: row.completionTokens, totalTokens: row.totalTokens, updatedAt: row.updatedAt }),
       schema_version: 1,
     });
   }

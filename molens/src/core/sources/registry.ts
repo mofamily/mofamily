@@ -1,0 +1,314 @@
+// 来源能力注册表 + 本机只读扫描器 + 自定义来源配置（2026-12-24 重构）。
+// 四层采集架构：L1 通用入站（inbound JSONL）/ L2 本机只读扫描 / L3 专用适配器 / L4 自定义配置。
+// 红线：扫描严格只读、候选默认关闭、须用户显式启用、不上传任何扫描结果。
+
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { atomicWrite } from '@mofamily/kernel';
+
+export type Granularity = 'single' | 'daily' | 'delta';
+export type Capability = 'latency' | 'cost' | 'httpStatus' | 'errorText' | 'cacheTokens'
+  | 'reasoningTokens' | 'sessionId' | 'calls' | 'backfill';
+
+export interface SourceDescriptor {
+  id: string;
+  label: string;
+  kind: 'inbound' | 'adapter' | 'custom';
+  granularity: Granularity;
+  capabilities: Capability[];
+  readOnly: true;
+  enabled: boolean;
+  /** 仅用于展示与诊断；永不写入。 */
+  paths: string[];
+  note?: string;
+  lastCollected?: string | null;
+  /** 专用只读适配器已实现并注册（本机检测到数据时自动采集）。 */
+  adapterImplemented?: boolean;
+  /** 实测本机无 token 用量字段。 */
+  noUsage?: boolean;
+}
+
+export interface CustomSourceConfig {
+  id: string;
+  label: string;
+  format: 'jsonl' | 'json' | 'sqlite';
+  path: string;
+  /** 字段映射：标准 CallEvent 字段 → 源文件字段名。 */
+  mapping?: Record<string, string>;
+  /** 复用的适配器行解析模板 id（如 codearts / qwen / zcode / minimax / lingxi / autoclaw）。 */
+  adapterId?: string;
+  granularity: Granularity;
+  enabled: boolean;
+}
+
+export interface SourceDoc {
+  version: number;
+  custom: CustomSourceConfig[];
+  /** 用户显式启用的候选来源 id（扫描器发现的默认不启用）。 */
+  enabledCandidates: string[];
+}
+
+export const BUILTIN_SOURCES: SourceDescriptor[] = [
+  {
+    id: 'bridge', label: '墨桥（模型通路）', kind: 'inbound', granularity: 'single',
+    capabilities: ['latency', 'httpStatus', 'errorText', 'cacheTokens'],
+    readOnly: true, enabled: true, paths: ['inbound/bridge/*.jsonl'],
+    note: '墨桥是数据面通路，非 Agent；每次转发由 ledger-hook 上报',
+  },
+  {
+    id: 'mofang', label: '墨坊 MoForge', kind: 'adapter', granularity: 'delta',
+    capabilities: ['sessionId', 'cacheTokens'],
+    readOnly: true, enabled: true, paths: ['~/.mofang/sessions.db'],
+    note: 'usage_stats 累计差额，无单次延迟与成本',
+  },
+  {
+    id: 'dsh', label: 'DSH', kind: 'adapter', granularity: 'daily',
+    capabilities: ['cost', 'calls', 'cacheTokens', 'reasoningTokens', 'backfill'],
+    readOnly: true, enabled: true, paths: ['~/.dsh/dsh-usage/usage-ledger.json'],
+    note: '按日聚合，含真实 cost 与 calls，无单次延迟',
+  },
+  {
+    id: 'workbuddy', label: 'WorkBuddy', kind: 'adapter', granularity: 'single',
+    capabilities: ['reasoningTokens', 'cacheTokens', 'sessionId', 'backfill'],
+    readOnly: true, enabled: false, adapterImplemented: true, paths: ['~/.workbuddy/projects/*/*.jsonl'],
+    note: '专用只读适配器已实现（会话 jsonl providerData.rawUsage 精确统计，毫秒时间戳与 prompt_tokens_details.cached_tokens；实测本机 39,177 条）',
+  },
+  {
+    id: 'claude', label: 'Claude Code', kind: 'adapter', granularity: 'single',
+    capabilities: ['cacheTokens', 'sessionId', 'backfill'],
+    readOnly: true, enabled: false, adapterImplemented: true, paths: ['~/.claude/projects/*/sessions-index.json'],
+    note: '专用只读适配器已实现（会话 jsonl message.usage 四字段）；本机检测到数据后自动采集',
+  },
+  {
+    id: 'codex', label: 'Codex', kind: 'adapter', granularity: 'single',
+    capabilities: ['cacheTokens', 'reasoningTokens', 'sessionId', 'backfill'],
+    readOnly: true, enabled: false, adapterImplemented: true, paths: ['~/.codex/sessions/**/*.jsonl'],
+    note: '专用只读适配器已实现（会话 jsonl payload.usage 精确 usage，含缓存读/写与推理 token）；本机检测到数据后自动采集',
+  },
+  {
+    id: 'atomcode', label: 'AtomCode', kind: 'adapter', granularity: 'delta',
+    capabilities: ['sessionId', 'backfill'],
+    readOnly: true, enabled: false, adapterImplemented: true, paths: ['~/.atomcode/datalog/bill-*/*.jsonl'],
+    note: '专用只读适配器已实现（estimated_tokens 累计差额）；口径为上下文估算，非精确 API usage，输入/输出未拆分',
+  },
+  {
+    id: 'qoder', label: 'Qoder', kind: 'adapter', granularity: 'single',
+    capabilities: [],
+    readOnly: true, enabled: false, adapterImplemented: true, paths: ['%APPDATA%/Qoder/User', '~/.qoder/state/nes_rate_limit.json'],
+    note: '只读诊断适配器已实现：本机未发现 token 用量字段（日志中的 token 为 machine token 告警），不造 token 事件、不猜数',
+  },
+  {
+    id: 'codearts', label: 'CodeArts', kind: 'adapter', granularity: 'single',
+    capabilities: ['reasoningTokens', 'cacheTokens', 'backfill'],
+    readOnly: true, enabled: false, adapterImplemented: true, paths: ['~/.codearts/kernel/sessions/*/*/history.jsonl'],
+    note: '专用只读适配器已实现（token_usage：prompt/completion/reasoning/cached_tokens），本机检测到数据后自动采集',
+  },
+  {
+    id: 'qwen', label: '千问', kind: 'adapter', granularity: 'single',
+    capabilities: ['reasoningTokens', 'cacheTokens', 'backfill'],
+    readOnly: true, enabled: false, adapterImplemented: true, paths: ['~/.qwen/projects/*/chats/*.jsonl'],
+    note: '专用只读适配器已实现（input/output/cached/thoughts_token_count 与 duration_ms）',
+  },
+  {
+    id: 'zcode', label: 'ZCode', kind: 'adapter', granularity: 'single',
+    capabilities: ['cacheTokens', 'backfill'],
+    readOnly: true, enabled: false, adapterImplemented: true, paths: ['~/.zcode/cli/rollout/model-io-*.jsonl'],
+    note: '专用只读适配器已实现（response.usage / providerMetadata 含缓存读）',
+  },
+  {
+    id: 'minimax', label: 'MiniMax Code', kind: 'adapter', granularity: 'single',
+    capabilities: ['cacheTokens', 'backfill'],
+    readOnly: true, enabled: false, adapterImplemented: true, paths: ['~/.minimax/v2/sessions/**/messages.jsonl'],
+    note: '专用只读适配器已实现（message.usage：input/output/cacheRead/cacheWrite）',
+  },
+  {
+    id: 'lingxi', label: 'WPS 灵犀 / 番茄小浣熊', kind: 'adapter', granularity: 'single',
+    capabilities: ['backfill'],
+    readOnly: true, enabled: false, adapterImplemented: true, paths: ['%APPDATA%/WPS 灵犀/app-server-data/state/accounts/*/sessions/*/rollout.jsonl'],
+    note: '专用只读适配器已实现（content.full_content.usage：input/output/total_tokens）',
+  },
+  {
+    id: 'autoclaw', label: 'AutoClaw', kind: 'adapter', granularity: 'single',
+    capabilities: ['cacheTokens', 'backfill'],
+    readOnly: true, enabled: false, adapterImplemented: true, paths: ['~/.openclaw-autoclaw/agents/*/sessions/*.jsonl'],
+    note: '专用只读适配器已实现（message.usage：input/output/cacheRead/cacheWrite），零用量错误行不造事件',
+  },
+  {
+    id: 'gcswitch', label: 'GC Switch', kind: 'adapter', granularity: 'daily',
+    capabilities: ['cost', 'calls', 'cacheTokens', 'backfill'],
+    readOnly: true, enabled: false, adapterImplemented: true, paths: ['~/.cc-switch/cc-switch.db'],
+    note: '专用只读适配器已实现（usage_daily_rollups 按日+app_type+model 聚合，含真实 USD 成本与请求数）',
+  },
+  {
+    id: 'cagent', label: 'cagent', kind: 'adapter', granularity: 'single',
+    capabilities: ['sessionId', 'cost', 'backfill'],
+    readOnly: true, enabled: false, adapterImplemented: true, paths: ['~/.cagent/session.db'],
+    note: '专用只读适配器已实现（sessions 表会话级 input/output/cost 汇总，非逐次请求计量）',
+  },
+];
+
+export interface CandidatePattern {
+  id: string;
+  label: string;
+  dirs: string[];
+  /** 候选数据文件类型提示（只读探测展示，不自动读取内容）。 */
+  files?: string[];
+}
+
+/** 本机常见 AI Agent 候选目录特征（2026-12-24 v1.1 扩至 35+，只读探测，不读取内容、不修改文件）。 */
+export const CANDIDATE_PATTERNS: CandidatePattern[] = [
+  { id: 'mofang', label: '墨坊 MoForge', dirs: ['.moforge', '.ai-coding-tool'], files: ['sessions.db'] },
+  { id: 'dsh', label: 'DSH', dirs: ['.dsh'], files: ['dsh-usage/usage-ledger.json', 'storages/cost-meter/ledger.json'] },
+  { id: 'workbuddy', label: 'WorkBuddy', dirs: ['.workbuddy', 'WorkBuddy'], files: ['projects/*/*.jsonl（rawUsage 精确统计）'] },
+  { id: 'qoder', label: 'Qoder', dirs: ['.qoder', '.qoder-cn', '.qoder-cli', 'Qoder', 'Qoder CN'], files: ['state/nes_rate_limit.json', 'logs/qodercli.log（无 token 用量）'] },
+  { id: 'qoderwork', label: 'QoderWork', dirs: ['.qoderwork', '.qoderworkcn'] },
+  { id: 'trae', label: 'TRAE CN', dirs: ['.trae-cn', '.trae', 'Trae CN'] },
+  { id: 'chatbox', label: 'Chatbox', dirs: ['xyz.chatboxapp.app'] },
+  { id: 'ollama', label: 'Ollama', dirs: ['.ollama', 'Ollama'], files: ['(本地模型服务，非用量账本)'] },
+  { id: 'anythingllm', label: 'AnythingLLM', dirs: ['anythingllm-desktop'] },
+  { id: 'codearts', label: 'CodeArts', dirs: ['.codearts', 'codearts'], files: ['kernel/sessions/.session-repair.v1'] },
+  { id: 'gcswitch', label: 'GC Switch', dirs: ['.cc-switch', 'com.ccswitch.desktop'], files: ['backups/db_backup_*.db'] },
+  { id: 'deepseek-harness', label: 'DeepSeek Harness', dirs: ['@deepseek-ai', '@deepseek-aidsh-desktop-updater'] },
+  { id: 'qwen', label: '千问', dirs: ['.qwen', '.qwen-agent'] },
+  { id: 'zcode', label: 'ZCode', dirs: ['.zcode', 'ZCode'], files: ['backup/*/tables.sqlite'] },
+  { id: 'doubao', label: '豆包', dirs: ['Doubao', 'DoubaoLinkRouter'] },
+  { id: 'monkeycode', label: 'MonkeyCode', dirs: ['com.chaitin.baizhi.monkeycode'] },
+  { id: 'marvis', label: 'Marvis', dirs: ['.marvis', 'marvis', 'Marvis'] },
+  { id: 'lingxi', label: 'WPS 灵犀 / 番茄小浣熊', dirs: ['.office-raccoon', 'WPS 灵犀', 'lingxi'], files: ['user-data/local-chat.sqlite3', 'user-data/change_history.db'] },
+  { id: 'autoclaw', label: 'AutoClaw', dirs: ['.openclaw-autoclaw', '.openclaw', 'AutoClaw-official', 'AutoClaw'], files: ['memory/main.sqlite', 'state/openclaw.sqlite'] },
+  { id: 'minimax', label: 'MiniMax Code', dirs: ['.minimax', 'MiniMax'], files: ['bunny/data/bunny.sqlite', 'v2/sqlite/runtime-state.sqlite'] },
+  { id: 'teleagent', label: 'TeleAgent', dirs: ['TeleAgent'] },
+  { id: 'claude', label: 'Claude Code', dirs: ['.claude'], files: ['projects/*/sessions-index.json'] },
+  { id: 'codex', label: 'Codex', dirs: ['.codex'], files: ['sessions/**/*.jsonl'] },
+  { id: 'atomcode', label: 'AtomCode', dirs: ['.atomcode', 'AtomCode'], files: ['datalog/bill-*/*.jsonl'] },
+  { id: 'lingma', label: '灵码 Lingma', dirs: ['.lingma'], files: ['cache/db/local.db'] },
+  { id: 'cagent', label: 'cagent', dirs: ['.cagent'], files: ['session.db', 'tui_state.db'] },
+  { id: 'joycode', label: 'JoyCode', dirs: ['.joycode', '.joycode-editor', 'joyCoder'] },
+  { id: 'gemini', label: 'Gemini CLI', dirs: ['.gemini'] },
+  { id: 'cursor', label: 'Cursor', dirs: ['.cursor', 'Cursor'] },
+  { id: 'kimi', label: 'Kimi', dirs: ['.kimi', '.kimi-webbridge'] },
+  { id: 'workbuddy-ai', label: 'WorkBuddy AI', dirs: ['.workbuddy-ai'] },
+  { id: 'opencode', label: 'OpenCode', dirs: ['.opencode', 'opencode'] },
+  { id: 'lingma-ide', label: 'Lingma IDE', dirs: ['.lingma', 'Tongyi Lingma'] },
+  { id: 'codebuddy', label: 'CodeBuddy', dirs: ['.codebuddy'] },
+  { id: 'copilot', label: 'Copilot', dirs: ['.copilot'] },
+  { id: 'agents', label: 'Agents 目录', dirs: ['.agents', '.cagent'] },
+  { id: 'air', label: 'Air', dirs: ['.air'] },
+  { id: 'iflow', label: 'iFlow', dirs: ['.iflow'] },
+  { id: 'qmind', label: 'QMind', dirs: ['.qmind'] },
+];
+
+export function sourcesFileOf(dataDir: string): string {
+  return path.join(dataDir, 'sources.json');
+}
+
+export function emptySourceDoc(): SourceDoc {
+  return { version: 1, custom: [], enabledCandidates: [] };
+}
+
+export async function loadSourceDoc(dataDir: string): Promise<SourceDoc> {
+  const raw = await fs.readFile(sourcesFileOf(dataDir), 'utf8').catch(() => '');
+  if (!raw.trim()) return emptySourceDoc();
+  try {
+    const parsed = JSON.parse(raw) as Partial<SourceDoc>;
+    return {
+      version: typeof parsed.version === 'number' ? parsed.version : 1,
+      custom: Array.isArray(parsed.custom) ? parsed.custom.filter(c => c && typeof c.path === 'string' && typeof c.id === 'string') : [],
+      enabledCandidates: Array.isArray(parsed.enabledCandidates) ? parsed.enabledCandidates.filter(x => typeof x === 'string') : [],
+    };
+  } catch { return emptySourceDoc(); }
+}
+
+export async function saveSourceDoc(dataDir: string, doc: SourceDoc): Promise<SourceDoc> {
+  const clean: SourceDoc = {
+    version: typeof doc.version === 'number' ? doc.version : 1,
+    custom: Array.isArray(doc.custom) ? doc.custom : [],
+    enabledCandidates: Array.isArray(doc.enabledCandidates) ? doc.enabledCandidates : [],
+  };
+  await atomicWrite(sourcesFileOf(dataDir), JSON.stringify(clean, null, 2));
+  return clean;
+}
+
+/** 只读扫描候选目录：只检查存在性，不读取其内部数据。 */
+export async function discoverLocalSources(extraRoots: string[] = []): Promise<Array<{ id: string; label: string; path: string }>> {
+  const home = os.homedir();
+  const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+  const roots = [home, appData, ...extraRoots];
+  const found = new Map<string, { id: string; label: string; path: string }>();
+  for (const root of roots) {
+    if (!root) continue;
+    for (const pattern of CANDIDATE_PATTERNS) {
+      if (found.has(pattern.id)) continue;
+      for (const dir of pattern.dirs) {
+        const candidate = path.join(root, dir);
+        try {
+          const stat = await fs.stat(candidate);
+          if (stat.isDirectory()) { found.set(pattern.id, { id: pattern.id, label: pattern.label, path: candidate }); break; }
+        } catch { /* 不存在是常态，静默跳过 */ }
+      }
+    }
+  }
+  return [...found.values()];
+}
+
+/** 汇总内置 + 自定义 + 已启用候选的来源视图。 */
+/** 实测无 token 用量账本的目录（只读探测过，不臆造映射、不造事件）。 */
+const NO_USAGE_IDS = new Set([
+  'trae', 'ollama', 'doubao', 'marvis', 'qoderwork', 'lingma', 'lingma-ide', 'joycode',
+  'chatbox', 'anythingllm', 'codebuddy', 'copilot', 'agents', 'air', 'qmind', 'workbuddy-ai',
+]);
+
+export function listSources(doc: SourceDoc, candidates: Array<{ id: string; label: string; path: string }> = []): SourceDescriptor[] {
+  const list = BUILTIN_SOURCES.map(s => ({ ...s, paths: [...s.paths], noUsage: NO_USAGE_IDS.has(s.id) }));
+  for (const c of candidates) {
+    if (list.some(s => s.id === c.id)) continue;
+    list.push({
+      id: c.id, label: c.label, kind: 'custom', granularity: 'single',
+      capabilities: [], readOnly: true, enabled: doc.enabledCandidates.includes(c.id),
+      paths: [c.path], note: NO_USAGE_IDS.has(c.id) ? '本机只读探测未发现 token 用量字段，不造事件' : '本机只读扫描发现，默认关闭，须手动启用',
+      noUsage: NO_USAGE_IDS.has(c.id),
+      adapterImplemented: false,
+    });
+  }
+  for (const custom of doc.custom) {
+    list.push({
+      id: custom.id, label: custom.label, kind: 'custom', granularity: custom.granularity,
+      capabilities: [], readOnly: true, enabled: custom.enabled,
+      paths: [custom.path], note: `自定义来源（${custom.format}）`, noUsage: false, adapterImplemented: false,
+    });
+  }
+  return list;
+}
+
+/** 只读探测全部命中路径与候选数据文件模板（用于设置页展示本机真实路径）。 */
+export async function discoverLocalSourcesDetailed(extraRoots: string[] = []): Promise<Array<{ id: string; label: string; paths: string[]; files: string[] }>> {
+  const home = os.homedir();
+  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const roots = [home, appData, localAppData, ...extraRoots];
+  const out: Array<{ id: string; label: string; paths: string[]; files: string[] }> = [];
+  for (const pattern of CANDIDATE_PATTERNS) {
+    const paths: string[] = [];
+    for (const root of roots) {
+      if (!root) continue;
+      for (const dir of pattern.dirs) {
+        const candidate = path.join(root, dir);
+        try {
+          const stat = await fs.stat(candidate);
+          if (stat.isDirectory()) { paths.push(candidate); break; }
+        } catch { /* 不存在是常态 */ }
+      }
+    }
+    if (paths.length) out.push({ id: pattern.id, label: pattern.label, paths, files: pattern.files ?? [] });
+  }
+  return out;
+}
+
+export function capabilityLabel(c: Capability): string {
+  return {
+    latency: '延迟', cost: '成本', httpStatus: 'HTTP 状态', errorText: '错误原文',
+    cacheTokens: '缓存 Token', reasoningTokens: '推理 Token', sessionId: '会话',
+    calls: '真实次数', backfill: '可回填',
+  }[c];
+}

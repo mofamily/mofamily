@@ -1,0 +1,587 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { Ledger, localDay } from '../src/core/ledger.ts';
+import {
+  ReportedPricing, TablePricing, PointsRulePricing, NonePricing,
+  loadPricing, savePricing, findRule, evaluatePricing, applyPricingToRows,
+  emptyPricingDoc, type PricingDoc, type PriceRule,
+} from '../src/core/pricing.ts';
+import { BUILTIN_SOURCES, discoverLocalSources, listSources, emptySourceDoc, saveSourceDoc, loadSourceDoc } from '../src/core/sources/registry.ts';
+import { ingestCustomSources } from '../src/core/sources/custom.ts';
+import { normalizeSoftware } from '../src/core/software.ts';
+import { mergePricing, defaultPricingDoc } from '../src/core/default-pricing.ts';
+import { defaultSettings, loadSettings, saveSettings } from '../src/core/settings.ts';
+import { CANDIDATE_PATTERNS, discoverLocalSourcesDetailed } from '../src/core/sources/registry.ts';
+import { validateTemplate, exportTemplate, previewImport } from '../src/core/pricing-template.ts';
+import { ADAPTERS, workbuddyAdapter, claudeAdapter, codexAdapter, atomcodeAdapter, qoderAdapter, gcswitchAdapter, cagentAdapter } from '../src/core/sources/adapters/index.ts';
+import { makeSessionAdapter, CODEARTS_SPEC, QWEN_SPEC, MINIMAX_SPEC } from '../src/core/sources/adapters/session-specs.ts';
+
+const now = () => new Date().toISOString();
+const dayOf = (offset = 0) => localDay(new Date(Date.now() - offset * 86400_000).toISOString());
+
+function fullEvent(overrides: Record<string, unknown> = {}) {
+  return {
+    software: 'mofang', model: 'hy4', upstream: 'tokenhub', source: 'bridge',
+    tokensIn: 1000, tokensOut: 500, latencyMs: 120, ok: true,
+    time: now(), category: null, schema_version: 1,
+    httpStatus: 200, errorText: null, tokensCacheRead: 100, tokensCacheWrite: 50,
+    tokensReasoning: 80, sessionId: 'sess-1', callsReported: 1,
+    costAmount: 0.012, costCurrency: 'CNY', costBasis: 'reported',
+    rawPayload: '{"extra":"keep"}',
+    ...overrides,
+  };
+}
+
+test('扩展列与 raw_payload 完整保留，老库 ALTER 迁移后新列全 NULL 不回填假值', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-reform-'));
+  const file = path.join(dir, 'ledger.db');
+  const ledger = await Ledger.open(file);
+  await ledger.insertEvents([fullEvent() as never]);
+  const row = ledger.events({ days: 7 })[0];
+  assert.equal(row.http_status, 200);
+  assert.equal(row.tokens_cache_read, 100);
+  assert.equal(row.tokens_cache_write, 50);
+  assert.equal(row.tokens_reasoning, 80);
+  assert.equal(row.session_id, 'sess-1');
+  assert.equal(row.calls_reported, 1);
+  assert.equal(row.cost_amount, 0.012);
+  assert.equal(row.cost_basis, 'reported');
+  assert.equal(row.raw_payload, '{"extra":"keep"}');
+  ledger.close();
+
+  // 模拟老库：仅有原 11 列
+  const { default: initSqlJs } = await import('sql.js');
+  const SQL = await initSqlJs();
+  const old = new SQL.Database();
+  old.run('CREATE TABLE events (id TEXT PRIMARY KEY, software TEXT NOT NULL, model TEXT NOT NULL, upstream TEXT NOT NULL, tokens_in INTEGER, tokens_out INTEGER, latency_ms INTEGER, ok INTEGER NOT NULL, category TEXT, time TEXT NOT NULL, source TEXT NOT NULL)');
+  old.run('INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?)', ['old1', 'mofang', 'hy4', 'tokenhub', 10, 20, 30, 1, null, now(), 'mofang']);
+  await fs.writeFile(file, Buffer.from(old.export()));
+  old.close();
+
+  const migrated = await Ledger.open(file);
+  const oldRow = migrated.events({ days: 7 })[0];
+  assert.equal(oldRow.tokens_in, 10, '老数据保留');
+  assert.equal(oldRow.cost_amount, null, '老数据成本不回填假值');
+  assert.equal(oldRow.raw_payload, null);
+  assert.equal(migrated.summary(7).calls, 1);
+  migrated.close();
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('summary 支持 from/to 自然范围与 byDay 补零日，成本按 basis 如实统计', async () => {
+  const ledger = await Ledger.open();
+  const d0 = dayOf(0);
+  await ledger.insertEvents([
+    fullEvent({ time: `${d0}T10:00:00.000Z`, costAmount: 0.02, costBasis: 'reported' }) as never,
+    fullEvent({ time: `${d0}T11:00:00.000Z`, costAmount: null, costBasis: null, ok: false, category: 'timeout', httpStatus: 429, errorText: 'rate limited' }) as never,
+  ]);
+  const s = ledger.summary({ from: d0, to: d0, fillDays: true });
+  assert.equal(s.windowFrom, d0);
+  assert.equal(s.windowTo, d0);
+  assert.equal(s.calls, 2);
+  assert.equal(s.byDay.length, 1);
+  assert.equal(s.byDay[0].calls, 2);
+  assert.equal(s.costTotal, 0.02, '只累计有值行，不猜数');
+  assert.equal(s.missingCost, 1);
+  assert.equal(s.costBasis.reported, 1);
+  assert.equal(ledger.events({ from: d0, to: d0, status: 'failed' })[0].error_text, 'rate limited');
+  ledger.close();
+});
+
+test('策略模式：reported 优先，TablePricing 按生效费率表计算，PointsRule 与 None 兜底', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-pricing-'));
+  const rule: PriceRule = {
+    upstream: 'tokenhub', model: 'hy4', currency: 'CNY',
+    inputPer1K: 0.01, outputPer1K: 0.02, cacheReadPer1K: 0.001,
+    effectiveFrom: '2020-01-01', pointsPer1K: 3,
+  };
+  const doc: PricingDoc = { version: 2, rules: [rule] };
+  await savePricing(dir, doc);
+  assert.equal((await loadPricing(dir)).version, 2);
+  assert.equal((await loadPricing(dir)).rules.length, 1);
+  assert.equal((await loadPricing(path.join(dir, 'missing'))).rules.length, 0, '坏/缺文件回落空规则');
+
+  const ledger = await Ledger.open();
+  await ledger.insertEvents([
+    fullEvent({ costAmount: 0.5, costBasis: 'reported' }) as never,
+    fullEvent({ costAmount: null, costBasis: null, time: new Date(Date.now() - 1000).toISOString() }) as never,
+  ]);
+  const rows = ledger.events({ days: 7 });
+  const found = findRule(doc, rows[1]);
+  assert.equal(found?.model, 'hy4');
+  assert.equal(evaluatePricing(rows[0], doc)?.basis, 'reported', '上游原值最高优先');
+  assert.equal(evaluatePricing(rows[0], doc)?.amount, 0.5);
+  const table = evaluatePricing(rows[1], doc, [new TablePricing(), new NonePricing()]);
+  assert.equal(table?.basis, 'priced');
+  assert.equal(table?.priceVersion, 'v2');
+  // billableInput=850→0.0085 + cacheRead 100→0.0001 + cacheWrite 50→0.0005 + output 500→0.01 + reasoning 80→0.0016
+  assert.equal(table?.amount, 0.0207);
+  const points = evaluatePricing(rows[1], doc, [new PointsRulePricing(), new NonePricing()]);
+  assert.equal(points?.basis, 'estimated');
+  assert.equal(points?.amount, 4.5);
+  assert.equal(evaluatePricing(rows[1], emptyPricingDoc(), [new ReportedPricing(), new TablePricing(), new NonePricing()]), null);
+  const applied = applyPricingToRows(rows, doc);
+  assert.equal(applied.priced, 1);
+  assert.equal(applied.rows[0].cost_amount, 0.5, '不覆盖 reported');
+  assert.equal(applied.rows[1].cost_basis, 'priced');
+  ledger.close();
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('credit 独立账本幂等且不污染 events 统计', async () => {
+  const ledger = await Ledger.open();
+  await ledger.insertEvents([fullEvent() as never]);
+  const a = await ledger.recordCreditSnapshot({ software: 'mofang', provider: 'TokenHub', balance: 1200, unit: 'points', source: 'manual' });
+  const b = await ledger.recordCreditSnapshot({ software: 'mofang', provider: 'TokenHub', balance: 1200, unit: 'points', source: 'manual' });
+  assert.equal(a.id, b.id, '同一快照幂等');
+  await ledger.recordCreditEvent({ software: 'mofang', provider: 'TokenHub', delta: -50, reason: 'consume', basis: 'estimated' });
+  assert.equal(ledger.creditSnapshots().length, 1);
+  assert.equal(ledger.creditEvents().length, 1);
+  assert.equal(ledger.creditEvents()[0].delta, -50);
+  assert.equal(ledger.summary(7).calls, 1, '积分账本不进 events 调用统计');
+  assert.equal(ledger.health(24).burnRate24h.calls, 1, 'health 含 24h 消耗速率');
+  ledger.close();
+});
+
+test('来源能力注册表与只读扫描：候选默认关闭，配置持久化', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-sources-'));
+  assert.equal(BUILTIN_SOURCES.find(s => s.id === 'bridge')?.kind, 'inbound');
+  assert.equal(BUILTIN_SOURCES.find(s => s.id === 'dsh')?.capabilities.includes('cost'), true);
+  assert.equal(BUILTIN_SOURCES.find(s => s.id === 'workbuddy')?.enabled, false);
+  const candidates = await discoverLocalSources();
+  assert.ok(Array.isArray(candidates));
+  const doc = emptySourceDoc();
+  doc.enabledCandidates = ['cursor'];
+  await saveSourceDoc(dir, doc);
+  const loaded = await loadSourceDoc(dir);
+  assert.deepEqual(loaded.enabledCandidates, ['cursor']);
+  const listed = listSources(loaded, [
+    { id: 'cursor', label: 'Cursor', path: '/tmp/.cursor' },
+    { id: 'qoder', label: 'Qoder', path: '/tmp/.qoder' },
+  ]);
+  assert.equal(listed.find(s => s.id === 'cursor')?.enabled, true);
+  assert.equal(listed.find(s => s.id === 'qoder')?.enabled, false, '未勾选候选默认关闭');
+  assert.ok(candidates.length >= 0, '只读扫描返回候选列表');
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('费率表注入账本后 summary/events/health 自动按策略计算，不覆盖 reported', async () => {
+  const ledger = await Ledger.open();
+  await ledger.insertEvents([
+    fullEvent({ costAmount: 0.5, costBasis: 'reported' }) as never,
+    fullEvent({ costAmount: null, costBasis: null, time: new Date(Date.now() - 1000).toISOString() }) as never,
+  ]);
+  const doc: PricingDoc = {
+    version: 3,
+    rules: [{ upstream: 'tokenhub', model: 'hy4', currency: 'CNY', inputPer1K: 0.01, outputPer1K: 0.02, effectiveFrom: '2020-01-01' }],
+  };
+  assert.equal(ledger.summary(7).costTotal, 0.5, '未注入费率表时只算 reported');
+  ledger.setPricing(doc);
+  const s = ledger.summary(7);
+  assert.equal(s.costTotal, 0.5 + 0.0216, '注入后按表补齐（含缓存/推理回退单价，合计 0.0216）');
+  assert.equal(s.costBasis.priced, 1);
+  assert.equal(s.costBasis.reported, 1);
+  assert.equal(ledger.events({ days: 7 }).find(r => r.cost_basis === 'reported')?.cost_amount, 0.5, 'reported 不被覆盖');
+  assert.equal(ledger.health(24).burnRate24h.cost, 0.5 + 0.0216, '24h 消耗速率同步走策略链');
+  ledger.setPricing(null);
+  assert.equal(ledger.summary(7).costTotal, 0.5, '撤销费率表后恢复原值');
+  ledger.close();
+});
+
+test('L4 自定义来源：JSONL 字节游标 + 完整行 + 坏行 + 幂等复采，JSON 字段映射', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-custom-'));
+  const jsonl = path.join(dir, 'a.jsonl');
+  const json = path.join(dir, 'b.json');
+  const line = (tokensIn = 100) => JSON.stringify({ model: 'hy4', upstream: 'tokenhub', software: 'cursor', source: 'cursor', time: now(), tokensIn, tokensOut: 50, ok: true }) + '\n';
+  await fs.writeFile(jsonl, line(100) + 'not-json\n' + line(120) + '{"model":"half');
+  await fs.writeFile(json, JSON.stringify([{ m: 'glm', u: 'tokenhub', t: now(), i: 200, o: 100, ok: true }]));
+  const cfg = [
+    { id: 'cur-jsonl', label: 'Cursor JSONL', format: 'jsonl' as const, path: jsonl, granularity: 'single' as const, enabled: true },
+    { id: 'cur-json', label: 'Cursor JSON', format: 'json' as const, path: json, granularity: 'single' as const, enabled: true,
+      mapping: { model: 'm', upstream: 'u', time: 't', tokensIn: 'i', tokensOut: 'o' } },
+  ];
+  const ledger = await Ledger.open();
+  const r1 = await ingestCustomSources({ dataDir: dir, ledger, configs: cfg });
+  assert.equal(r1.inserted, 3, 'JSONL 2 完整行 + JSON 1 条');
+  assert.equal(r1.badLines, 1, '坏行跳过，尾行等待');
+  assert.equal(r1.errors.length, 0);
+  const r2 = await ingestCustomSources({ dataDir: dir, ledger, configs: cfg });
+  assert.equal(r2.inserted, 0, '复采幂等不重复计数');
+  assert.equal(ledger.summary(7).calls, 3);
+  assert.equal(ledger.events({ days: 7 }).find(e => e.model === 'glm')?.tokens_in, 200, '字段映射生效');
+  assert.equal(ledger.events({ days: 7 }).find(e => e.model === 'hy4' && e.tokens_in === 100)?.raw_payload?.includes('"tokensIn":100'), true, '原始负载保留');
+  ledger.close();
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('v1.1：software 归一化把 UA 映射为可读接出方', () => {
+  assert.equal(normalizeSoftware('mofang', 'mofang', 'mofang'), '墨坊 MoForge');
+  assert.equal(normalizeSoftware('dsh', 'deepseek-official', 'dsh'), 'DSH');
+  assert.equal(normalizeSoftware('WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0', 'opencode', 'bridge'), 'WorkBuddy');
+  assert.equal(normalizeSoftware('undici', 'atomcode', 'bridge'), 'AtomCode 客户端');
+  assert.equal(normalizeSoftware('curl/8.22.0', 'opencode', 'bridge'), 'curl 脚本');
+  assert.equal(normalizeSoftware('node', 'opencode', 'bridge'), 'OpenCode 客户端');
+  assert.equal(normalizeSoftware('deepseek-harness/0.2.2-rc.5', 'deepseek-official', 'bridge'), 'DeepSeek Harness');
+  assert.equal(normalizeSoftware('unknown', '', ''), '未知客户端');
+});
+
+test('v1.1：内置默认价目可配置，用户规则优先，missing 模式不套默认', async () => {
+  const doc = defaultPricingDoc();
+  assert.ok(doc.rules.length >= 10, '内置默认价目覆盖常见模型');
+  const ledger = await Ledger.open();
+  await ledger.insertEvents([
+    fullEvent({ model: 'opencode/hy4-flash-free', upstream: 'opencode', costAmount: null, costBasis: null }) as never,
+    fullEvent({ model: 'glm5.3-flash', upstream: 'atomcode', costAmount: null, costBasis: null, time: new Date(Date.now() - 1000).toISOString() }) as never,
+  ]);
+  ledger.setPricing(mergePricing({ version: 1, rules: [] }, 'builtin'));
+  let s = ledger.summary(7);
+  assert.equal(s.costTotal, 0.00548, '免费档 0 + 默认价目补足 glm5.3-flash（0.002/0.006 含缓存与推理）');
+  const userRule: PriceRule = { upstream: 'atomcode', model: 'glm5.3-flash', currency: 'CNY', inputPer1K: 0.1, outputPer1K: 0.2 };
+  ledger.setPricing(mergePricing({ version: 2, rules: [userRule] }, 'builtin'));
+  s = ledger.summary(7);
+  assert.ok(s.costTotal > 0.1, '用户自定义规则覆盖内置默认价目');
+  ledger.setPricing(mergePricing({ version: 2, rules: [userRule] }, 'missing'));
+  s = ledger.summary(7);
+  assert.equal(s.missingCost, 1, 'missing 模式不套内置免费档规则 → 该条记为缺价目');
+  assert.equal(s.costTotal, 0.216, '仅用户规则生效（0.1/0.2 含缓存与推理）');
+  ledger.close();
+});
+
+test('v1.1：设置新增默认价目模式与来源布局，35+ 预置 agent 扫描', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-v11-'));
+  assert.equal(defaultSettings().retentionDays, 180);
+  assert.equal(defaultSettings().defaultPricingMode, 'builtin');
+  assert.equal(defaultSettings().sourceNavLayout, 'left');
+  assert.equal(defaultSettings().priceUnit, 'per1K');
+  assert.equal(defaultSettings().timePrecision, 'day');
+  assert.equal(defaultSettings().ingestIntervalSec, 15);
+  assert.equal(defaultSettings().showLatency, true);
+  await saveSettings(dir, { ...defaultSettings(), retentionDays: 90, defaultPricingMode: 'missing', sourceNavLayout: 'top', priceUnit: 'per1M', timePrecision: 'minute', ingestIntervalSec: 60, showLatency: false });
+  const loaded = await loadSettings(dir);
+  assert.equal(loaded.defaultPricingMode, 'missing');
+  assert.equal(loaded.sourceNavLayout, 'top');
+  assert.equal(loaded.priceUnit, 'per1M');
+  assert.equal(loaded.timePrecision, 'minute');
+  assert.equal(loaded.ingestIntervalSec, 60);
+  assert.equal(loaded.showLatency, false);
+  assert.ok(CANDIDATE_PATTERNS.length >= 35, `预置 agent 清单 ${CANDIDATE_PATTERNS.length} 条`);
+  const detailed = await discoverLocalSourcesDetailed([dir]);
+  assert.ok(Array.isArray(detailed));
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('v1.2：费率模板 v1 严格校验、导出与导入差异预览', async () => {
+  const raw = await fs.readFile('G:/15_mofamily/docs/molens/design/molens-pricing-template-v1.json', 'utf8');
+  const parsed = JSON.parse(raw) as unknown;
+  const ok = validateTemplate(parsed);
+  assert.equal(ok.ok, true, '默认模板合规');
+  if (!ok.ok) return;
+  assert.equal(ok.doc.rules.length, 12);
+  const exported = exportTemplate(ok.doc.rules, 'user');
+  assert.equal(exported.schema, 'molens-pricing/v1');
+  assert.equal(exported.unit, 'per1K');
+  assert.equal(validateTemplate({ ...parsed, schema: 'other/v2' }).ok, false, 'E_SCHEMA 拒绝');
+  assert.equal(validateTemplate({ ...parsed, unit: 'per1M' }).ok, false, 'E_UNIT 拒绝 per1M');
+  assert.equal(validateTemplate({ ...parsed, rules: [{ ...ok.doc.rules[0], inputPer1K: -1 }] }).ok, false, 'E_FIELD 拒绝负数');
+  assert.equal(validateTemplate({ ...parsed, rules: [{ ...ok.doc.rules[0], effectiveFrom: '2026-13-45' }] }).ok, false, 'E_DATE 拒绝非法日期');
+  assert.equal(validateTemplate({ ...parsed, rules: [ok.doc.rules[0], ok.doc.rules[0]] }).ok, false, 'E_DUPLICATE 拒绝重复');
+  const current = ok.doc.rules.slice(0, 2).map(r => ({ ...r })) as PriceRule[];
+  const incoming = ok.doc.rules.slice(1, 4).map(r => ({ ...r })) as PriceRule[];
+  const skip = previewImport(current, incoming, 'skip');
+  assert.equal(skip.added, 2);
+  assert.equal(skip.skipped, 1);
+  const overwrite = previewImport(current, incoming, 'overwrite');
+  assert.equal(overwrite.overwritten, 1);
+  assert.equal(overwrite.added, 2);
+});
+
+test('v1.2：缓存三价与缓存命中率统计', async () => {
+  const ledger = await Ledger.open();
+  await ledger.insertEvents([fullEvent({ tokensCacheRead: 300, tokensCacheWrite: 100, costAmount: null, costBasis: null }) as never]);
+  const s = ledger.summary(7);
+  assert.equal(s.cacheTokens, 400);
+  assert.equal(s.cacheHitRate, 400 / (1000 + 400), '缓存命中率 = cacheTokens/(tokensIn+cacheTokens)');
+  const doc: PricingDoc = {
+    version: 1,
+    rules: [{ upstream: 'tokenhub', model: 'hy4', currency: 'CNY', inputPer1K: 0.01, outputPer1K: 0.02,
+      cacheReadPer1K: 0.001, cacheWritePer1K: 0.005, reasoningPer1K: 0.1 }],
+  };
+  ledger.setPricing(doc);
+  const priced = ledger.events({ days: 7 })[0];
+  assert.equal(priced.cost_basis, 'priced');
+  // billableInput=1000-300-100=600→0.006 + cacheRead 300→0.0003 + cacheWrite 100→0.0005
+  // + output 500→0.01 + reasoning 80→0.008
+  assert.equal(priced.cost_amount, 0.0248);
+  ledger.close();
+});
+
+test('v1.2：时间范围支持到时分（ISO 局部时间）', async () => {
+  const ledger = await Ledger.open();
+  const day = dayOf(0);
+  await ledger.insertEvents([
+    fullEvent({ time: `${day}T09:00:00.000Z` }) as never,
+    fullEvent({ time: `${day}T15:00:00.000Z`, tokensIn: 999 }) as never,
+  ]);
+  assert.equal(ledger.events({ from: `${day}T10:00`, to: `${day}T20:00` }).length, 1, '仅命中 15:00 的事件');
+  assert.equal(ledger.summary({ from: `${day}T10:00`, to: `${day}T20:00` }).calls, 1);
+  ledger.close();
+});
+
+test('v1.3：days=0 表示全量（不钳成 1 天）', async () => {
+  const ledger = await Ledger.open();
+  await ledger.insertEvents([
+    fullEvent({ time: `${dayOf(0)}T09:00:00.000Z` }) as never,
+    fullEvent({ time: `${dayOf(200)}T09:00:00.000Z`, tokensIn: 999 }) as never,
+  ]);
+  assert.equal(ledger.events({ days: 0 }).length, 2, 'days=0 不限时间，包含 200 天前事件');
+  assert.equal(ledger.summary({ days: 0 }).calls, 2);
+  assert.equal(ledger.events({ days: 7 }).length, 1);
+  ledger.close();
+});
+
+test('v1.3：WorkBuddy 会话 jsonl rawUsage 精确统计 + 幂等', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-wb-'));
+  const proj = path.join(dir, '.workbuddy', 'projects', 'p1');
+  await fs.mkdir(proj, { recursive: true });
+  await fs.writeFile(path.join(proj, 's1.jsonl'), JSON.stringify({
+    id: 'wb-1', timestamp: Date.now(), sessionId: 's1',
+    providerData: { model: 'hy4flash-free', rawUsage: {
+      prompt_tokens: 1000, completion_tokens: 200, cached_tokens: 0,
+      prompt_tokens_details: { cached_tokens: 100 },
+      completion_tokens_details: { reasoning_tokens: 50 },
+    } },
+  }) + '\n');
+  const ledger = await Ledger.open();
+  const stateFile = path.join(dir, 'workbuddy-state.json');
+  const r1 = await workbuddyAdapter.collect({ ledger, stateFile, env: { WORKBUDDY_DATA_DIR: dir } });
+  assert.equal(r1.inserted, 1, '精确 rawUsage 入账');
+  const row = ledger.events({ days: 7 })[0];
+  assert.equal(row.tokens_in, 1000);
+  assert.equal(row.tokens_out, 200);
+  assert.equal(row.tokens_cache_read, 100);
+  assert.equal(row.tokens_reasoning, 50);
+  assert.equal(row.session_id, 's1');
+  assert.equal(row.model, 'hy4flash-free');
+  const r2 = await workbuddyAdapter.collect({ ledger, stateFile, env: { WORKBUDDY_DATA_DIR: dir } });
+  assert.equal(r2.inserted, 0, '字节游标 + dedupeKey 幂等');
+  ledger.close();
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('v1.2：Claude Code 适配器（会话 jsonl usage 四字段 + 幂等复采）', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-claude-'));
+  const projects = path.join(dir, 'projects', 'G--test');
+  await fs.mkdir(projects, { recursive: true });
+  const jsonl = path.join(projects, 'sess.jsonl');
+  const line = JSON.stringify({
+    type: 'assistant', uuid: 'u-1', timestamp: now(), sessionId: 'cs-1',
+    message: { model: 'claude-sonnet-4', usage: { input_tokens: 1000, output_tokens: 200,
+      cache_read_input_tokens: 400, cache_creation_input_tokens: 100 } },
+  });
+  await fs.writeFile(jsonl, `${line}\n`, 'utf8');
+  await fs.writeFile(path.join(projects, 'sessions-index.json'), JSON.stringify({
+    version: 1, entries: [{ sessionId: 'cs-1', fullPath: jsonl }],
+  }), 'utf8');
+  const ledger = await Ledger.open();
+  const stateFile = path.join(dir, 'claude-state.json');
+  const r1 = await claudeAdapter.collect({ ledger, stateFile, env: { CLAUDE_DATA_DIR: dir } });
+  assert.equal(r1.inserted, 1);
+  const row = ledger.events({ days: 7 })[0];
+  assert.equal(row.tokens_cache_read, 400);
+  assert.equal(row.tokens_cache_write, 100);
+  assert.equal(row.session_id, 'cs-1');
+  assert.equal(row.source, 'claude');
+  const r2 = await claudeAdapter.collect({ ledger, stateFile, env: { CLAUDE_DATA_DIR: dir } });
+  assert.equal(r2.inserted, 0, '游标+dedupeKey 幂等');
+  ledger.close();
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('v1.2：5 款专用适配器全部注册，Codex 精确 usage 含缓存与推理', async () => {
+  assert.equal(ADAPTERS.length, 13, '13 款本机实测只读适配器全部注册');
+  assert.deepEqual(ADAPTERS.slice(0, 5).map(a => a.id), ['workbuddy', 'claude', 'codex', 'atomcode', 'qoder']);
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-codex-'));
+  const sessions = path.join(dir, 'sessions');
+  await fs.mkdir(sessions, { recursive: true });
+  const jsonl = path.join(sessions, 'rollout.jsonl');
+  const line = JSON.stringify({
+    timestamp: now(), type: 'event_msg',
+    payload: { session_id: 'cx-1', turn_id: 3, response_id: 'r-3', model: 'gpt-5',
+      usage: { input_tokens: 1000, output_tokens: 200, cached_input_tokens: 300,
+        cache_write_input_tokens: 100, reasoning_output_tokens: 50 } },
+  });
+  await fs.writeFile(jsonl, `${line}\n`, 'utf8');
+  const ledger = await Ledger.open();
+  const r1 = await codexAdapter.collect({ ledger, stateFile: path.join(dir, 'codex-state.json'), env: { CODEX_DATA_DIR: dir } });
+  assert.equal(r1.inserted, 1);
+  const row = ledger.events({ days: 7 })[0];
+  assert.equal(row.tokens_in, 1000);
+  assert.equal(row.tokens_out, 200);
+  assert.equal(row.tokens_cache_read, 300);
+  assert.equal(row.tokens_cache_write, 100);
+  assert.equal(row.tokens_reasoning, 50);
+  assert.equal(row.session_id, 'cx-1');
+  const r2 = await codexAdapter.collect({ ledger, stateFile: path.join(dir, 'codex-state.json'), env: { CODEX_DATA_DIR: dir } });
+  assert.equal(r2.inserted, 0, '游标+dedupeKey 幂等');
+  ledger.close();
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('v1.2：AtomCode 估算上下文用量差额 + Qoder 只读诊断不造事件', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-atom-'));
+  const bill = path.join(dir, 'datalog', 'bill-abc');
+  await fs.mkdir(bill, { recursive: true });
+  const file = path.join(bill, 'req.jsonl');
+  const makeLine = (tokens: number, step: number) => JSON.stringify({
+    step, session_id: 'at-1', turn_id: 2, request_id: 5, model: 'deepseek-v4-flash', estimated_tokens: tokens,
+  });
+  await fs.writeFile(file, `${makeLine(100, 1)}\n${makeLine(150, 2)}\n`, 'utf8');
+  const ledger = await Ledger.open();
+  const stateFile = path.join(dir, 'atomcode-state.json');
+  const r1 = await atomcodeAdapter.collect({ ledger, stateFile, env: { ATOMCODE_DATA_DIR: dir } });
+  assert.equal(r1.inserted, 0, '首轮播种不回填历史估算');
+  await fs.appendFile(file, `${makeLine(210, 3)}\n`, 'utf8');
+  const r2 = await atomcodeAdapter.collect({ ledger, stateFile, env: { ATOMCODE_DATA_DIR: dir } });
+  assert.equal(r2.inserted, 1, '估算增量 210-150=60 入账');
+  const row = ledger.events({ days: 7 })[0];
+  assert.equal(row.tokens_in, 60);
+  assert.equal(row.tokens_out, 0, '估算口径不猜输出');
+  assert.equal(row.source, 'atomcode');
+
+  const qdir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-qoder-'));
+  await fs.writeFile(path.join(qdir, 'aicoding-usage-equity-notice-state.json'), JSON.stringify({ version: 1, enabled: false }), 'utf8');
+  const qr = await qoderAdapter.collect({ env: { APPDATA: qdir } });
+  assert.equal(qr.ok, true);
+  assert.equal(qr.emitted, 0, 'Qoder 无 token 用量字段，不造事件');
+  assert.equal(ledger.summary(7).calls, 1, 'Qoder 不改变调用统计');
+  ledger.close();
+  await fs.rm(dir, { recursive: true, force: true });
+  await fs.rm(qdir, { recursive: true, force: true });
+});
+
+test('v1.3：CodeArts / 千问 / MiniMax 通用会话引擎字段映射', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-sess-'));
+  const ca = path.join(dir, '.codearts', 'kernel', 'sessions', 's1');
+  const qw = path.join(dir, '.qwen', 'projects', 'p1');
+  const mm = path.join(dir, '.minimax', 'v2', 'sessions');
+  await fs.mkdir(ca, { recursive: true });
+  await fs.mkdir(qw, { recursive: true });
+  await fs.mkdir(mm, { recursive: true });
+  await fs.writeFile(path.join(ca, 'history.jsonl'), JSON.stringify({
+    id: 'ca-1', timestamp: now(), role: 'assistant', model_ref: { model_id: 'glm-5.3-flash' },
+    token_usage: { prompt_tokens: 1000, completion_tokens: 200, reasoning_tokens: 50, cached_tokens: 100 },
+  }) + '\n');
+  await fs.writeFile(path.join(qw, 'chat.jsonl'), JSON.stringify({
+    uuid: 'q-1', timestamp: now(), sessionId: 'qs-1',
+    message: { model: 'qwen-flash', usage: { input_token_count: 800, output_token_count: 120,
+      cached_content_token_count: 50, thoughts_token_count: 20, duration_ms: 500 } },
+  }) + '\n');
+  await fs.writeFile(path.join(mm, 'messages.jsonl'), JSON.stringify({
+    message_id: 'm-1', turn_id: 'mt-1',
+    message: { model: 'MiniMax-M3.1-Flash', timestamp: Date.now(), responseId: 'mr-1',
+      usage: { input: 900, output: 150, cacheRead: 300, cacheWrite: 0 } },
+  }) + '\n');
+  const ledger = await Ledger.open();
+  const a1 = await makeSessionAdapter(CODEARTS_SPEC).collect({ ledger, stateFile: path.join(dir, 'ca.json'), env: { HOME: dir } });
+  const a2 = await makeSessionAdapter(QWEN_SPEC).collect({ ledger, stateFile: path.join(dir, 'qw.json'), env: { HOME: dir } });
+  const a3 = await makeSessionAdapter(MINIMAX_SPEC).collect({ ledger, stateFile: path.join(dir, 'mm.json'), env: { HOME: dir } });
+  assert.equal(a1.inserted, 1);
+  assert.equal(a2.inserted, 1);
+  assert.equal(a3.inserted, 1);
+  const rows = ledger.events({ days: 7 });
+  const caRow = rows.find(r => r.source === 'codearts');
+  assert.equal(caRow?.tokens_in, 1000);
+  assert.equal(caRow?.tokens_reasoning, 50);
+  assert.equal(caRow?.tokens_cache_read, 100);
+  const qwRow = rows.find(r => r.source === 'qwen');
+  assert.equal(qwRow?.tokens_in, 800);
+  assert.equal(qwRow?.latency_ms, 500);
+  const mmRow = rows.find(r => r.source === 'minimax');
+  assert.equal(mmRow?.tokens_cache_read, 300);
+  const a1b = await makeSessionAdapter(CODEARTS_SPEC).collect({ ledger, stateFile: path.join(dir, 'ca.json'), env: { HOME: dir } });
+  assert.equal(a1b.inserted, 0, '游标+dedupeKey 幂等');
+  ledger.close();
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('v1.3：GC Switch 日聚合与 cagent 会话汇总适配器', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-sqlite-'));
+  const gcFile = path.join(dir, 'cc-switch.db');
+  const cgFile = path.join(dir, 'session.db');
+  const { default: initSqlJs } = await import('sql.js');
+  const SQL = await initSqlJs();
+  const db1 = new SQL.Database();
+  db1.run('CREATE TABLE usage_daily_rollups (date TEXT, app_type TEXT, model TEXT, request_count INTEGER, success_count INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_creation_tokens INTEGER, total_cost_usd REAL, avg_latency_ms REAL)');
+  db1.run('INSERT INTO usage_daily_rollups VALUES (?,?,?,?,?,?,?,?,?,?,?)', [dayOf(0), 'claude', 'claude-sonnet-4', 5, 5, 2000, 300, 100, 20, 0.012, 800]);
+  await fs.writeFile(gcFile, Buffer.from(db1.export()));
+  db1.close();
+  const db2 = new SQL.Database();
+  db2.run('CREATE TABLE sessions (id TEXT, created_at TEXT, input_tokens INTEGER, output_tokens INTEGER, cost REAL)');
+  db2.run('INSERT INTO sessions VALUES (?,?,?,?,?)', ['c-1', now(), 1500, 250, 0.005]);
+  await fs.writeFile(cgFile, Buffer.from(db2.export()));
+  db2.close();
+  const ledger = await Ledger.open();
+  const g1 = await gcswitchAdapter.collect({ ledger, env: { GC_SWITCH_DATA_DIR: dir }, file: gcFile });
+  const c1 = await cagentAdapter.collect({ ledger, env: { CAGENT_DATA_DIR: dir }, file: cgFile });
+  assert.equal(g1.inserted, 1);
+  assert.equal(c1.inserted, 1);
+  const gcRow = ledger.events({ days: 7 }).find(r => r.source === 'gcswitch');
+  assert.equal(gcRow?.tokens_in, 2000);
+  assert.equal(gcRow?.calls_reported, 5);
+  assert.equal(gcRow?.cost_amount, 0.012);
+  assert.equal(gcRow?.cost_currency, 'USD');
+  const cgRow = ledger.events({ days: 7 }).find(r => r.source === 'cagent');
+  assert.equal(cgRow?.tokens_out, 250);
+  const g2 = await gcswitchAdapter.collect({ ledger, env: { GC_SWITCH_DATA_DIR: dir }, file: gcFile });
+  assert.equal(g2.inserted, 0, '日聚合幂等');
+  ledger.close();
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('v1.4：自定义来源可选适配器模板解析真实协议', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-custom-tpl-'));
+  const file = path.join(dir, 'myagent.jsonl');
+  await fs.writeFile(file, JSON.stringify({
+    message_id: 'cm-1', turn_id: 'ct-1',
+    message: { model: 'MiniMax-M3.1-Flash', timestamp: Date.now(), responseId: 'cr-1',
+      usage: { input: 500, output: 100, cacheRead: 200, cacheWrite: 0 } },
+  }) + '\n');
+  const ledger = await Ledger.open();
+  const r = await ingestCustomSources({
+    dataDir: dir, ledger,
+    configs: [{ id: 'custom-myagent', label: 'MyAgent', path: file, format: 'jsonl',
+      adapterId: 'minimax', granularity: 'single', enabled: true }],
+  });
+  assert.equal(r.inserted, 1, '选 MiniMax 适配器模板后可解析自定义路径');
+  const row = ledger.events({ days: 7 })[0];
+  assert.equal(row.source, 'custom-myagent');
+  assert.equal(row.tokens_in, 500);
+  assert.equal(row.tokens_cache_read, 200);
+
+  const jsonFile = path.join(dir, 'myagent.json');
+  await fs.writeFile(jsonFile, JSON.stringify([{
+    message_id: 'cj-1', turn_id: 'ct-2',
+    message: { model: 'MiniMax-M3.1-Flash', timestamp: Date.now(), responseId: 'cr-2',
+      usage: { input: 300, output: 60, cacheRead: 0, cacheWrite: 0 } },
+  }]), 'utf8');
+  const r2 = await ingestCustomSources({
+    dataDir: dir, ledger,
+    configs: [{ id: 'custom-json', label: 'MyAgent JSON', path: jsonFile, format: 'json',
+      adapterId: 'minimax', granularity: 'single', enabled: true }],
+  });
+  assert.equal(r2.inserted, 1, 'JSON 格式同样支持适配器模板');
+  const jsonRow = ledger.events({ days: 7 }).find(e => e.source === 'custom-json');
+  assert.equal(jsonRow?.tokens_in, 300);
+
+  const onlyOne = await ingestCustomSources({
+    dataDir: dir, ledger,
+    configs: [{ id: 'custom-myagent', label: 'MyAgent', path: file, format: 'jsonl',
+      adapterId: 'minimax', granularity: 'single', enabled: true }],
+  });
+  assert.equal(onlyOne.inserted, 0, '只采指定来源时其余来源不被重复消费');
+  ledger.close();
+  await fs.rm(dir, { recursive: true, force: true });
+});
