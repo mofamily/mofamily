@@ -9,7 +9,12 @@ export interface EntryView {
   /** 可读项目名（采集时能确定才有；展示回退 project）。 */
   project_label?: string | null;
 }
-export interface Stats { total: number; archived?: number; bySoftware: Record<string, number> }
+export interface Stats {
+  total: number; archived?: number;
+  bySoftware: Record<string, number>;
+  /** 按项目计数（检索页的项目下拉用；store.stats() 运行时返回）。 */
+  byProject: Record<string, number>;
+}
 /** 源状态（V17 多源总览源卡片）。 */
 export interface SourceStatus {
   id: string; name: string; enabled: boolean; available: boolean;
@@ -53,6 +58,18 @@ export interface McpDiscoveryView {
   servers: McpServerView[];
   diagnostics: Array<{ code: string; message: string; sourcePath: string; source: string; scope: string; serverName?: string }>;
 }
+/** 家族 MCP 服务状态（注册表里声明了 MCP 入口的产品）。 */
+export interface FamilyMcpService {
+  id: string; name: string; online: boolean; port: number;
+  command: string; args: string[]; capabilities: string[];
+}
+/** 运行设置（与主进程 MomemoSettings 同形）。 */
+export interface SettingsView {
+  autoCollect: boolean; collectIntervalMinutes: number;
+  collectSources: Record<string, boolean>;
+  /** 双写墨库开关（默认 false；核心已实现，采集链路尚未接线）。 */
+  mokbDualWrite: boolean;
+}
 
 /** 参数净化：对象（含 Vue reactive Proxy）→ 纯 JSON 结构；原始值原样。 */
 function clean<T>(value: T): T {
@@ -68,8 +85,8 @@ const bridge = (window as unknown as { momemo: {
   stats: () => Promise<Stats & { pending?: number }>;
   sourcesStatus: () => Promise<SourceStatus[]>;
   pendingCount: () => Promise<number>;
-  settingsGet: () => Promise<{ autoCollect: boolean; collectIntervalMinutes: number; collectSources: Record<string, boolean> }>;
-  settingsSet: (patch: unknown) => Promise<{ autoCollect: boolean; collectIntervalMinutes: number; collectSources: Record<string, boolean> }>;
+  settingsGet: () => Promise<SettingsView>;
+  settingsSet: (patch: unknown) => Promise<SettingsView>;
   exportPack: (payload: unknown) => Promise<{ file: string; project: string; count: number }>;
   exportsList: () => Promise<PackSummary[]>;
   exportsRead: (file: string) => Promise<string>;
@@ -82,6 +99,7 @@ const bridge = (window as unknown as { momemo: {
   conflictsList: () => Promise<ConflictView[]>;
   conflictsResolve: (payload: { id: string; action: 'merged' | 'discarded' }) => Promise<{ resolved: boolean }>;
   mcpDiscovery: () => Promise<McpDiscoveryView>;
+  mcpFamilyStatus: () => Promise<FamilyMcpService[]>;
   themeGet: () => Promise<'system' | 'light' | 'dark'>;
   setTheme: (choice: 'system' | 'light' | 'dark') => Promise<'system' | 'light' | 'dark'>;
   onNativeThemeChanged: (listener: (dark: boolean) => void) => () => void;
@@ -110,6 +128,7 @@ export const momemoApi = {
   conflictsList: () => bridge.conflictsList(),
   conflictsResolve: (payload: { id: string; action: 'merged' | 'discarded' }) => bridge.conflictsResolve(clean(payload)),
   mcpDiscovery: () => bridge.mcpDiscovery(),
+  mcpFamilyStatus: () => bridge.mcpFamilyStatus(),
   themeGet: () => bridge.themeGet(),
   setTheme: (choice: 'system' | 'light' | 'dark') => bridge.setTheme(choice),
   onNativeThemeChanged: (listener: (dark: boolean) => void) => bridge.onNativeThemeChanged(listener),

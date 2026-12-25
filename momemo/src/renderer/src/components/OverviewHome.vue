@@ -234,16 +234,16 @@ defineExpose({ refresh });
                 <NTag size="small" type="warning">相似度 {{ (c.score * 100).toFixed(1) }}%</NTag>
                 <span class="chip">{{ c.project }}</span>
                 <span class="spacer" />
-                <span class="time">{{ c.created_at.slice(0, 10) }}</span>
+                <span class="time">{{ c.createdAt.slice(0, 10) }}</span>
               </div>
               <div class="conflict-bodies">
                 <div class="conflict-side">
                   <b>保留</b>
-                  <p>{{ c.keep_content?.slice(0, 200) }}</p>
+                  <p>{{ c.keep?.content?.slice(0, 200) }}</p>
                 </div>
                 <div class="conflict-side">
                   <b>重复</b>
-                  <p>{{ c.dup_content?.slice(0, 200) }}</p>
+                  <p>{{ c.dup?.content?.slice(0, 200) }}</p>
                 </div>
               </div>
               <div class="acts">

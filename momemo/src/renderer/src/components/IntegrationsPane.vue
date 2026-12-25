@@ -4,7 +4,7 @@ import { ref, onMounted } from 'vue';
 import { NButton, NModal, NTag } from 'naive-ui';
 import { momemoApi } from '../api.ts';
 import KnowledgeBaseView from './KnowledgeBaseView.vue';
-import McpView from './McpViews.vue';
+import McpView from './McpView.vue';
 
 const kbOpen = ref(false);
 const mcpOpen = ref(false);

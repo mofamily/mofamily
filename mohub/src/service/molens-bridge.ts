@@ -11,6 +11,15 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { list, registryDir } from '@mofamily/kernel';
 
+export interface MolensCreditSnapshot {
+  software: string;
+  provider: string;
+  balance: number;
+  unit: string;
+  source: string;
+  time: string;
+}
+
 export interface MolensHealthView {
   /** false = 墨镜未跑/未装/端点不可达（error 说明原因）。 */
   available: boolean;
@@ -19,6 +28,10 @@ export interface MolensHealthView {
   calls?: number;
   windowHours?: number;
   lastTime?: string | null;
+  /** 近 24h 消耗速率（墨镜重构新增，旧墨镜缺失时 undefined）。 */
+  burnRate24h?: { calls: number; tokens: number; cost: number };
+  /** 独立积分/余量快照（旧墨镜缺失时 undefined）。 */
+  credits?: MolensCreditSnapshot[];
   /** 余量建议档位（degraded→tight；其余 null=保持手动）。 */
   suggestedLevel: 'tight' | null;
   fetchedAt: string;
@@ -59,12 +72,16 @@ export async function fetchMolensHealth(opts: {
       // 墨镜进程活着但事件循环卡死时 undici 默认约 5 分钟才超时——总览刷新一直转圈（S-20 类）
       signal: AbortSignal.timeout(3000),
     });
-    const json = (await res.json()) as { payload: { status?: string; successRate?: number; calls?: number; windowHours?: number; lastTime?: string; error?: { message?: string } } };
+    const json = (await res.json()) as { payload: {
+      status?: string; successRate?: number; calls?: number; windowHours?: number; lastTime?: string;
+      burnRate24h?: { calls: number; tokens: number; cost: number }; error?: { message?: string };
+    } };
     if (!res.ok) {
       return { available: false, suggestedLevel: null, fetchedAt: now, error: json.payload?.error?.message ?? `HTTP ${res.status}` };
     }
     const p = json.payload;
     const status = p.status === 'healthy' || p.status === 'degraded' || p.status === 'no_data' ? p.status : 'no_data';
+    const credits = await fetchMolensCredits({ port: opts.port, token, fetchFn: doFetch });
     return {
       available: true,
       status,
@@ -72,6 +89,8 @@ export async function fetchMolensHealth(opts: {
       calls: typeof p.calls === 'number' ? p.calls : undefined,
       windowHours: p.windowHours,
       lastTime: p.lastTime,
+      burnRate24h: p.burnRate24h,
+      credits,
       suggestedLevel: status === 'degraded' ? 'tight' : null,
       fetchedAt: now,
     };
@@ -80,9 +99,41 @@ export async function fetchMolensHealth(opts: {
   }
 }
 
+/** 拉取独立积分/余量快照（旁观者：任何失败静默返回 undefined，不影响 health）。 */
+export async function fetchMolensCredits(opts: { port: number; token: string; fetchFn?: typeof fetch }): Promise<MolensCreditSnapshot[] | undefined> {
+  try {
+    const doFetch = opts.fetchFn ?? fetch;
+    const res = await doFetch(`http://127.0.0.1:${opts.port}/ledger/credits`, {
+      headers: { Authorization: `Bearer ${opts.token}` },
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) return undefined;
+    const json = (await res.json()) as { payload?: { snapshots?: MolensCreditSnapshot[] } };
+    const list = json.payload?.snapshots;
+    return Array.isArray(list) ? list : undefined;
+  } catch { return undefined; }
+}
+
 /** 余量感知映射（纯函数可测）：degraded → tight，其余保持手动。 */
 export function healthToQuotaLevel(health: MolensHealthView | null): 'tight' | null {
   return health?.available && health.status === 'degraded' ? 'tight' : null;
+}
+
+/** 真实积分余额 + 24h 消耗速率 → 余量档位建议（不猜数：仅 points 量纲明确时推导，不自动升档覆盖手动）。 */
+export function suggestQuotaLevelFromCredits(
+  health: MolensHealthView | null,
+  software: string,
+  minDays = 2,
+): 'plenty' | 'normal' | 'tight' | null {
+  if (!health?.available || health.status === 'degraded') return null;
+  const snap = (health.credits ?? []).find(c => c.software === software);
+  if (!snap || snap.unit !== 'points') return null;
+  const burn = health.burnRate24h?.calls ?? 0;
+  if (burn <= 0) return null;
+  const daysLeft = snap.balance / burn;
+  if (daysLeft < minDays) return 'tight';
+  if (daysLeft >= minDays * 7) return 'plenty';
+  return 'normal';
 }
 
 /** 对外入口：发现 → 拉取（60s 缓存）。墨镜没跑是常态——available:false 不算错误。 */

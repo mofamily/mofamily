@@ -222,6 +222,8 @@ ipcMain.handle('momemo:settings-set', async (_event, patch: unknown) => {
       : settings.collectIntervalMinutes,
     // 源开关（V17 多源）：只收合法键的 boolean，其余保持现值（normalize 会兜底）
     collectSources: { ...settings.collectSources },
+    // 双写墨库开关：patch 里没给就保持现值——否则每次保存设置都会把它归一化回默认 false
+    mokbDualWrite: typeof source.mokbDualWrite === 'boolean' ? source.mokbDualWrite : settings.mokbDualWrite,
   };
   if (source.collectSources && typeof source.collectSources === 'object' && !Array.isArray(source.collectSources)) {
     const patchSources = source.collectSources as Record<string, unknown>;
