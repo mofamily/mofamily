@@ -5,6 +5,7 @@
     "moduleResolution": "NodeNext",
     "rewriteRelativeImportExtensions": true,
     "strict": true,
+    "resolveJsonModule": true,
     "types": ["node"],
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true
