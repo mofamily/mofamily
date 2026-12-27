@@ -80,6 +80,8 @@ export interface SummaryFilterView {
   source?: string;
   status?: 'all' | 'ok' | 'failed';
   fillDays?: boolean;
+  /** 按来源分解（byDay.bySource）——默认关闭，不增开销。 */
+  breakdownBySource?: boolean;
 }
 
 export interface IngestResultView {
@@ -247,6 +249,15 @@ export interface SettingsView {
   calendarIntensityMetric: 'tokens' | 'calls' | 'cost';
   sourceSort: 'calls' | 'name';
   sourceRailWidth: number;
+  /** 关闭窗口行为：tray=最小化到托盘继续后台采集（默认）/ quit=关窗即退出。 */
+  closeBehavior: 'tray' | 'quit';
+  uiScale: number;
+  /** health 降级阈值（成功率低于此值标 degraded，默认 0.9）。 */
+  healthDegradedThreshold: number;
+  /** 是否在账本里保留原始负载（源文件原文，默认关——实测占账本 70%）。 */
+  keepRawPayload: boolean;
+  /** 首启引导是否已完成。 */
+  onboarded: boolean;
   bounds: { default: number; min: number; max: number };
   lastCleanup: { at: string; removedEvents: number } | null;
   lastIngest: IngestStatusView | null;
@@ -271,6 +282,33 @@ export interface BridgeLedgerView {
   found: boolean;
   ledgerEnabled: boolean | null;
   path: string;
+}
+
+/** 通知条目（墨桥踩坑手册 U-13：关键事件要告知使用者，并且留历史可回看）。 */
+export interface NotificationView {
+  id: string;
+  kind: 'ingest' | 'pricing' | 'system';
+  level: 'info' | 'success' | 'warning' | 'error';
+  title: string;
+  detail: string;
+  at: string;
+  read: boolean;
+  /** 合并次数：同一事件在合并窗口内累计发生了几次。 */
+  count: number;
+}
+export interface NotificationPayloadView {
+  list: NotificationView[];
+  unread: number;
+}
+
+/** 采集进度（首启全量回填时给 UI 实时反馈）。 */
+export interface IngestProgressView {
+  phase: 'read' | 'insert' | 'done';
+  done: number;
+  total: number;
+  source?: string;
+  inserted: number;
+  backfill: boolean;
 }
 
 export interface CleanupPreviewView {
@@ -303,6 +341,8 @@ const bridge = (window as unknown as { molens: {
   pricingExport: (scope: 'defaults' | 'user' | 'merged') => Promise<PricingTemplateView>;
   pricingValidate: (jsonText: string) => Promise<PricingValidateView>;
   pricingImport: (input: { jsonText: string; strategy: 'skip' | 'overwrite' }) => Promise<PricingImportResultView>;
+  /** 首次使用：一键导入墨镜自己的内置默认价目表（与「导入本地模板」同一条校验→预览→写入路径）。 */
+  pricingImportDefaults: (input: { strategy: 'skip' | 'overwrite' }) => Promise<PricingImportResultView & { total?: number }>;
   ingestStatus: () => Promise<IngestStatusView | null>;
   sourceStates: () => Promise<Record<string, { status: 'collecting' | 'collected' | 'failed'; at: string; inserted: number; error?: string }>>;
   ingestSource: (id: string) => Promise<{ ok: boolean; inserted?: number; duplicates?: number; rows?: number; status?: string; at?: string; error?: string }>;
@@ -317,13 +357,28 @@ const bridge = (window as unknown as { molens: {
   sourcesDetailed: () => Promise<Array<{ id: string; label: string; paths: string[]; files: string[] }>>;
   sourcesSave: (doc: Record<string, unknown>) => Promise<SourceView[]>;
   settingsGet: () => Promise<SettingsView>;
-  settingsSave: (patch: Partial<Pick<SettingsView, 'retentionDays' | 'defaultPricingMode' | 'sourceNavLayout' | 'priceUnit' | 'timePrecision' | 'followCurrentTime' | 'ingestIntervalSec' | 'showLatency' | 'colorSlots' | 'calendarFollowWindow' | 'calendarIntensityMetric' | 'sourceSort' | 'sourceRailWidth'>>) => Promise<SettingsView & { cleanup?: CleanupView }>;
+  settingsSave: (patch: Partial<Pick<SettingsView, 'retentionDays' | 'defaultPricingMode' | 'sourceNavLayout' | 'priceUnit' | 'timePrecision' | 'followCurrentTime' | 'ingestIntervalSec' | 'showLatency' | 'colorSlots' | 'calendarFollowWindow' | 'calendarIntensityMetric' | 'sourceSort' | 'sourceRailWidth' | 'closeBehavior' | 'uiScale' | 'healthDegradedThreshold' | 'keepRawPayload' | 'onboarded'>>) => Promise<SettingsView & { cleanup?: CleanupView }>;
   cleanupPreview: (retentionDays?: number) => Promise<CleanupPreviewView>;
   cleanup: () => Promise<CleanupView>;
   themeGet: () => Promise<'system' | 'light' | 'dark'>;
   setTheme: (choice: 'system' | 'light' | 'dark') => Promise<{ ok: boolean }>;
   onNativeThemeChanged: (listener: (dark: boolean) => void) => () => void;
   bridgeLedger: () => Promise<BridgeLedgerView>;
+  /** 账本导出（P3-3）：days=0 表示全部；includeRawPayload 默认 false（原始负载可能含提示词）；file 给了就直接写（脚本化用）。 */
+  ledgerExport: (opts: { days: number; includeRawPayload?: boolean; file?: string }) => Promise<{ ok: boolean; canceled?: boolean; file?: string; count?: number; credits?: number; error?: string }>;
+  ledgerImport: (opts?: { file?: string }) => Promise<{ ok: boolean; canceled?: boolean; added?: number; duplicates?: number; badLines?: number; credits?: number; file?: string; error?: string }>;
+  onLedgerPortabilityProgress: (listener: (payload: { phase: 'export' | 'import'; done: number; total: number }) => void) => () => void;
+  /** 采集进度（首启全量回填的实时反馈）：phase=read/insert/done，done/total=适配器进度，inserted=已入账条数。 */
+  ingestProgressGet: () => Promise<IngestProgressView | null>;
+  onIngestProgress: (listener: (payload: IngestProgressView) => void) => () => void;
+  /** 账本原始负载占用（字节）与是否保留。 */
+  ledgerRawUsage: () => Promise<{ bytes: number; keepRawPayload: boolean }>;
+  /** 瘦身：清除已存的原始负载（先备份账本）。 */
+  ledgerSlim: () => Promise<{ ok: boolean; freed?: number; changed?: number; backup?: string | null; error?: string }>;
+  notificationsList: () => Promise<NotificationPayloadView>;
+  notificationsRead: (id?: string) => Promise<NotificationPayloadView>;
+  notificationsClear: () => Promise<NotificationPayloadView>;
+  onNotificationsChanged: (listener: (payload: NotificationPayloadView) => void) => () => void;
 } }).molens;
 
 export const molensApi = {
@@ -338,6 +393,7 @@ export const molensApi = {
   pricingExport: (scope: 'defaults' | 'user' | 'merged') => bridge.pricingExport(scope),
   pricingValidate: (jsonText: string) => bridge.pricingValidate(jsonText),
   pricingImport: (input: { jsonText: string; strategy: 'skip' | 'overwrite' }) => bridge.pricingImport(clean(input)),
+  pricingImportDefaults: (input: { strategy: 'skip' | 'overwrite' }) => bridge.pricingImportDefaults(clean(input)),
   ingestStatus: () => bridge.ingestStatus(),
   sourceStates: () => bridge.sourceStates(),
   ingestSource: (id: string) => bridge.ingestSource(id),
@@ -359,6 +415,17 @@ export const molensApi = {
   setTheme: (choice: 'system' | 'light' | 'dark') => bridge.setTheme(choice),
   onNativeThemeChanged: (listener: (dark: boolean) => void) => bridge.onNativeThemeChanged(listener),
   bridgeLedger: () => bridge.bridgeLedger(),
+  ledgerExport: (opts: { days: number; includeRawPayload?: boolean }) => bridge.ledgerExport(clean(opts)),
+  ledgerImport: (opts?: { file?: string }) => bridge.ledgerImport(opts ? clean(opts) : undefined),
+  onLedgerPortabilityProgress: (listener: (payload: { phase: 'export' | 'import'; done: number; total: number }) => void) => bridge.onLedgerPortabilityProgress(listener),
+  ingestProgressGet: () => bridge.ingestProgressGet(),
+  onIngestProgress: (listener: (payload: IngestProgressView) => void) => bridge.onIngestProgress(listener),
+  ledgerRawUsage: () => bridge.ledgerRawUsage(),
+  ledgerSlim: () => bridge.ledgerSlim(),
+  notificationsList: () => bridge.notificationsList(),
+  notificationsRead: (id?: string) => bridge.notificationsRead(id),
+  notificationsClear: () => bridge.notificationsClear(),
+  onNotificationsChanged: (listener: (payload: NotificationPayloadView) => void) => bridge.onNotificationsChanged(listener),
 };
 
 /** 展示辅助：百分比 / token 数 / 延迟 / 金额。 */

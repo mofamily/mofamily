@@ -10,6 +10,22 @@ function sanitize<T>(value: T): T {
 const invoke = (channel: string, ...args: unknown[]): Promise<unknown> =>
   ipcRenderer.invoke(channel, ...args.map(sanitize));
 
+/** 通知条目（墨桥踩坑手册 U-13：关键事件必须告知使用者并留历史）。 */
+export interface NotificationView {
+  id: string;
+  kind: 'ingest' | 'pricing' | 'system';
+  level: 'info' | 'success' | 'warning' | 'error';
+  title: string;
+  detail: string;
+  at: string;
+  read: boolean;
+  count: number;
+}
+export interface NotificationPayloadView {
+  list: NotificationView[];
+  unread: number;
+}
+
 const api = {
   ingest: () => invoke('molens:ingest'),
   summary: (options: unknown) => invoke('molens:summary', options),
@@ -22,6 +38,7 @@ const api = {
   pricingExport: (scope: unknown) => invoke('molens:pricing-export', scope),
   pricingValidate: (jsonText: unknown) => invoke('molens:pricing-validate', jsonText),
   pricingImport: (input: unknown) => invoke('molens:pricing-import', input),
+  pricingImportDefaults: (input: unknown) => invoke('molens:pricing-import-defaults', input),
   ingestStatus: () => invoke('molens:ingest-status'),
   sourceStates: () => invoke('molens:source-states'),
   ingestSource: (id: string) => invoke('molens:ingest-source', id),
@@ -47,6 +64,33 @@ const api = {
     return () => ipcRenderer.removeListener('molens:native-theme', handler);
   },
   bridgeLedger: () => invoke('molens:bridge-ledger'),
+  // ── 账本导出 / 导入（P3-3）──
+  ledgerExport: (opts: { days: number; includeRawPayload?: boolean; file?: string }) => invoke('molens:ledger-export', opts),
+  ledgerImport: (opts?: { file?: string }) => invoke('molens:ledger-import', opts),
+  onLedgerPortabilityProgress: (listener: (payload: { phase: 'export' | 'import'; done: number; total: number }) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: { phase: 'export' | 'import'; done: number; total: number }) => listener(payload);
+    ipcRenderer.on('molens:ledger-portability-progress', handler);
+    return () => ipcRenderer.removeListener('molens:ledger-portability-progress', handler);
+  },
+  // ── 采集进度（首启全量回填的实时反馈）──
+  ingestProgressGet: () => invoke('molens:ingest-progress-get'),
+  onIngestProgress: (listener: (payload: { phase: 'read' | 'insert' | 'done'; done: number; total: number; source?: string; inserted: number; backfill: boolean }) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: { phase: 'read' | 'insert' | 'done'; done: number; total: number; source?: string; inserted: number; backfill: boolean }) => listener(payload);
+    ipcRenderer.on('molens:ingest-progress', handler);
+    return () => ipcRenderer.removeListener('molens:ingest-progress', handler);
+  },
+  // ── 账本瘦身（清除已存的原始负载）──
+  ledgerRawUsage: () => invoke('molens:ledger-raw-usage'),
+  ledgerSlim: () => invoke('molens:ledger-slim'),
+  // ── 通知中心 ──
+  notificationsList: () => invoke('molens:notifications-list'),
+  notificationsRead: (id?: string) => invoke('molens:notifications-read', id),
+  notificationsClear: () => invoke('molens:notifications-clear'),
+  onNotificationsChanged: (listener: (payload: NotificationPayloadView) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: NotificationPayloadView) => listener(payload);
+    ipcRenderer.on('molens:notifications-changed', handler);
+    return () => ipcRenderer.removeListener('molens:notifications-changed', handler);
+  },
 };
 
 contextBridge.exposeInMainWorld('molens', api);
