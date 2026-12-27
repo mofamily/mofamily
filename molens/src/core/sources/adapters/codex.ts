@@ -4,15 +4,13 @@
 // 精确单次 usage，含缓存读/写与推理 token；只读、字节游标、dedupeKey 幂等。
 
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import { atomicWrite } from '@mofamily/kernel';
 import type { CallEvent } from '@mofamily/kernel';
 import type { SourceAdapter, AdapterResult } from './types.ts';
+import { homeOf, appDataOf } from '../env-paths.ts';
+import { readCursorState, writeCursorState, safeAdvanceOffset } from './state.ts';
 
-interface CodexState { version: number; files: Record<string, number>; }
-
-export function locateCodexSessions(env: NodeJS.ProcessEnv = process.env, home: string = os.homedir()): string {
+export function locateCodexSessions(env: NodeJS.ProcessEnv = process.env, home: string = homeOf(env)): string {
   return env.CODEX_DATA_DIR ? path.join(env.CODEX_DATA_DIR, 'sessions') : path.join(home, '.codex', 'sessions');
 }
 
@@ -73,12 +71,7 @@ export const codexAdapter: SourceAdapter = {
   async collect({ ledger, stateFile, env = process.env }): Promise<AdapterResult> {
     const files = await listJsonl(locateCodexSessions(env));
     if (!files.length) return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: 0 };
-    let state: CodexState = { version: 1, files: {} };
-    try {
-      const parsed = JSON.parse(await fs.readFile(stateFile, 'utf8')) as Partial<CodexState>;
-      if (parsed && typeof parsed === 'object' && parsed.files) state = { version: 1, files: parsed.files };
-    } catch { /* 无状态：从 0 开始，靠 dedupeKey 防重复 */ }
-
+    const state = await readCursorState(stateFile);
     const events: CallEvent[] = [];
     for (const file of files) {
       const bytes = await fs.readFile(file).catch(() => null);
@@ -88,14 +81,19 @@ export const codexAdapter: SourceAdapter = {
       const chunk = bytes.subarray(offset);
       const lastNewline = chunk.lastIndexOf(0x0a);
       if (lastNewline < 0) continue;
+      let suspicious = 0;
+      let emittedFromFile = 0;
       for (const line of chunk.subarray(0, lastNewline + 1).toString('utf8').split('\n')) {
-        const event = parseLine(line.trim());
-        if (event) events.push(event);
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const event = parseLine(trimmed);
+        if (event) { events.push(event); emittedFromFile++; }
+        else if (trimmed.startsWith('{')) suspicious++;
       }
-      state.files[file] = offset + lastNewline + 1;
+      state.files[file] = safeAdvanceOffset(offset, lastNewline, suspicious, emittedFromFile);
     }
     const written = await ledger.insertEvents(events);
-    await atomicWrite(stateFile, JSON.stringify(state, null, 2));
+    await writeCursorState(stateFile, state);
     return { ok: true, emitted: events.length, inserted: written.inserted, duplicates: written.duplicates, rows: files.length };
   },
 };

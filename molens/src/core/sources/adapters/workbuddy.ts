@@ -4,15 +4,13 @@
 // session_usage（只有 3 行）导致严重漏采。只读、字节游标、dedupeKey 幂等，不与差额重复计数。
 
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import { atomicWrite } from '@mofamily/kernel';
 import type { CallEvent } from '@mofamily/kernel';
 import type { SourceAdapter, AdapterResult } from './types.ts';
+import { readCursorState, writeCursorState, safeAdvanceOffset } from './state.ts';
 
-interface WorkBuddyState { version: number; files: Record<string, number>; }
-
-export function locateWorkBuddyProjects(env: NodeJS.ProcessEnv = process.env, home: string = os.homedir()): string {
+import { homeOf } from '../env-paths.ts';
+export function locateWorkBuddyProjects(env: NodeJS.ProcessEnv = process.env, home: string = homeOf(env)): string {
   return path.join(env.WORKBUDDY_DATA_DIR || home, '.workbuddy', 'projects');
 }
 
@@ -81,11 +79,7 @@ export const workbuddyAdapter: SourceAdapter = {
   async collect({ ledger, stateFile, env = process.env }): Promise<AdapterResult> {
     const files = await listFiles(locateWorkBuddyProjects(env));
     if (!files.length) return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: 0 };
-    let state: WorkBuddyState = { version: 1, files: {} };
-    try {
-      const parsed = JSON.parse(await fs.readFile(stateFile, 'utf8')) as Partial<WorkBuddyState>;
-      if (parsed?.files) state = { version: 1, files: parsed.files };
-    } catch { /* 无状态：靠 dedupeKey 幂等 */ }
+    const state = await readCursorState(stateFile);
     const events: CallEvent[] = [];
     for (const file of files) {
       const bytes = await fs.readFile(file).catch(() => null);
@@ -95,14 +89,19 @@ export const workbuddyAdapter: SourceAdapter = {
       const chunk = bytes.subarray(offset);
       const lastNewline = chunk.lastIndexOf(0x0a);
       if (lastNewline < 0) continue;
+      let suspicious = 0;
+      let emittedFromFile = 0;
       for (const line of chunk.subarray(0, lastNewline + 1).toString('utf8').split('\n')) {
-        const event = parseLine(line.trim());
-        if (event) events.push(event);
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const event = parseLine(trimmed);
+        if (event) { events.push(event); emittedFromFile++; }
+        else if (trimmed.startsWith('{')) suspicious++;
       }
-      state.files[file] = offset + lastNewline + 1;
+      state.files[file] = safeAdvanceOffset(offset, lastNewline, suspicious, emittedFromFile);
     }
     const written = await ledger.insertEvents(events);
-    await atomicWrite(stateFile, JSON.stringify(state, null, 2));
+    await writeCursorState(stateFile, state);
     return { ok: true, emitted: events.length, inserted: written.inserted, duplicates: written.duplicates, rows: files.length };
   },
 };

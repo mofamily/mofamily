@@ -1,8 +1,8 @@
+import { homeOf, appDataOf } from '../env-paths.ts';
 // P2 适配器只读探针（Codex / Qoder / AtomCode）：只列路径、文件名与 JSON 顶层键名，
 // 不读取消息正文、不打印凭据、不臆造 usage 映射；实测通过后才编写专用适配器。
 
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 
 export interface ProbeReport {
@@ -41,8 +41,8 @@ async function firstFileIn(dir: string, predicate: (name: string) => boolean): P
 }
 
 export async function probeAdapters(env: NodeJS.ProcessEnv = process.env): Promise<ProbeReport[]> {
-  const home = os.homedir();
-  const appData = env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  const home = homeOf(env);
+  const appData = appDataOf(env);
   const reports: ProbeReport[] = [];
 
   // Codex：优先 sessions/*.jsonl，其次 logs_2.sqlite

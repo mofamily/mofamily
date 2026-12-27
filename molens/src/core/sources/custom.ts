@@ -3,11 +3,12 @@
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { atomicWrite, normalizeCallEvent } from '@mofamily/kernel';
+import { normalizeCallEvent } from '@mofamily/kernel';
 import type { CallEvent } from '@mofamily/kernel';
 import type { Ledger } from '../ledger.ts';
 import type { CustomSourceConfig } from './registry.ts';
 import { SESSION_EXTRACTORS } from './adapters/session-specs.ts';
+import { readCursorState, writeCursorState, safeAdvanceOffset, type CursorState } from './adapters/state.ts';
 
 export interface CustomIngestResult {
   sources: number;
@@ -17,30 +18,12 @@ export interface CustomIngestResult {
   errors: Array<{ id: string; error: string }>;
 }
 
-interface CustomCursor {
-  version: number;
-  /** `<id>|<file>` → 已消费字节 offset。 */
-  files: Record<string, number>;
-}
-
 function cursorFileOf(dataDir: string): string {
   return path.join(dataDir, 'custom-state.json');
 }
 
-async function readCursor(dataDir: string): Promise<CustomCursor> {
-  const raw = await fs.readFile(cursorFileOf(dataDir), 'utf8').catch(() => '');
-  if (!raw.trim()) return { version: 1, files: {} };
-  try {
-    const parsed = JSON.parse(raw) as Partial<CustomCursor>;
-    if (parsed && typeof parsed === 'object' && parsed.files && typeof parsed.files === 'object') {
-      const files: Record<string, number> = {};
-      for (const [k, v] of Object.entries(parsed.files)) {
-        if (typeof v === 'number' && Number.isFinite(v) && v >= 0) files[k] = v;
-      }
-      return { version: 1, files };
-    }
-  } catch { /* 游标损坏：从头读，靠幂等键兜底 */ }
-  return { version: 1, files: {} };
+async function readCursor(dataDir: string): Promise<CursorState> {
+  return readCursorState(cursorFileOf(dataDir));
 }
 
 /** 字段映射：mapping 的键是 CallEvent 字段名，值是源文件字段名。 */
@@ -86,6 +69,7 @@ export async function ingestCustomSources(opts: {
         if (lastNewline < 0) continue; // 尾行未写完，等下一轮
         const extractor = config.adapterId ? SESSION_EXTRACTORS[config.adapterId] : undefined;
         const events: CallEvent[] = [];
+        let suspicious = 0;
         for (const line of chunk.subarray(0, lastNewline + 1).toString('utf8').split('\n')) {
           const trimmed = line.trim();
           if (!trimmed) continue;
@@ -97,14 +81,14 @@ export async function ingestCustomSources(opts: {
               event = { ...event, source: config.id, upstream: config.id, software: config.id,
                 dedupeKey: `${config.id}:${event.dedupeKey ?? ''}` };
             }
-            if (!event) { result.badLines++; continue; }
+            if (!event) { result.badLines++; suspicious++; continue; }
             events.push(event);
           } catch { result.badLines++; }
         }
         const written = await opts.ledger.insertEvents(events);
         result.inserted += written.inserted;
         result.duplicates += written.duplicates;
-        cursor.files[key] = offset + lastNewline + 1;
+        cursor.files[key] = safeAdvanceOffset(offset, lastNewline, suspicious, events.length);
       } else if (config.format === 'json') {
         const doc = JSON.parse(bytes.toString('utf8')) as unknown;
         const list = Array.isArray(doc) ? doc : (doc && typeof doc === 'object' && Array.isArray((doc as { events?: unknown }).events)
@@ -131,7 +115,7 @@ export async function ingestCustomSources(opts: {
   }
 
   for (const key of Object.keys(cursor.files)) if (!present.has(key)) delete cursor.files[key];
-  await atomicWrite(cursorFileOf(opts.dataDir), JSON.stringify(cursor, null, 2));
+  await writeCursorState(cursorFileOf(opts.dataDir), cursor);
   return result;
 }
 

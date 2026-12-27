@@ -2,11 +2,10 @@
 // 统一只读、字节游标、dedupeKey 幂等、只入账非零 token 的真实用量行。
 
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import { atomicWrite } from '@mofamily/kernel';
 import type { CallEvent } from '@mofamily/kernel';
 import type { SourceAdapter, AdapterResult } from './types.ts';
+import { readCursorState, writeCursorState, safeAdvanceOffset } from './state.ts';
 
 export interface SessionSpec {
   id: string;
@@ -99,11 +98,7 @@ export function makeSessionAdapter(spec: SessionSpec): SourceAdapter {
         await listFiles(root, spec.match, files);
       }
       if (!files.length) return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: 0 };
-      let state: { version: number; files: Record<string, number> } = { version: 1, files: {} };
-      try {
-        const parsed = JSON.parse(await fs.readFile(stateFile, 'utf8')) as { files?: Record<string, number> };
-        if (parsed?.files) state = { version: 1, files: parsed.files };
-      } catch { /* 无状态：靠 dedupeKey 防重复 */ }
+      const state = await readCursorState(stateFile);
       const events: CallEvent[] = [];
       for (const file of files) {
         const bytes = await fs.readFile(file).catch(() => null);
@@ -113,6 +108,8 @@ export function makeSessionAdapter(spec: SessionSpec): SourceAdapter {
         const chunk = bytes.subarray(offset);
         const lastNewline = chunk.lastIndexOf(0x0a);
         if (lastNewline < 0) continue;
+        let suspicious = 0;
+        let emittedFromFile = 0;
         for (const line of chunk.subarray(0, lastNewline + 1).toString('utf8').split('\n')) {
           const trimmed = line.trim();
           if (!trimmed) continue;
@@ -120,20 +117,22 @@ export function makeSessionAdapter(spec: SessionSpec): SourceAdapter {
             const parsed = JSON.parse(trimmed) as unknown;
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
             const event = spec.extract(parsed as Record<string, unknown>, file);
-            if (event) events.push(event);
-          } catch { /* 坏行跳过 */ }
+            if (event) { events.push(event); emittedFromFile++; }
+            else suspicious++;
+          } catch { /* 非 JSON 坏行跳过 */ }
         }
-        state.files[file] = offset + lastNewline + 1;
+        state.files[file] = safeAdvanceOffset(offset, lastNewline, suspicious, emittedFromFile);
       }
       const written = await ledger.insertEvents(events);
-      await atomicWrite(stateFile, JSON.stringify(state, null, 2));
+      await writeCursorState(stateFile, state);
       return { ok: true, emitted: events.length, inserted: written.inserted, duplicates: written.duplicates, rows: files.length };
     },
   };
 }
 
-const HOME = (env?: NodeJS.ProcessEnv) => env?.HOME || os.homedir();
-const APPDATA = (env?: NodeJS.ProcessEnv) => env?.APPDATA || path.join(HOME(env), 'AppData', 'Roaming');
+import { homeOf, appDataOf } from '../env-paths.ts';
+const HOME = (env?: NodeJS.ProcessEnv) => homeOf(env);
+const APPDATA = (env?: NodeJS.ProcessEnv) => appDataOf(env);
 
 export const CODEARTS_SPEC: SessionSpec = {
   id: 'codearts', label: 'CodeArts', capabilities: ['reasoningTokens', 'cacheTokens', 'backfill'],
@@ -224,19 +223,28 @@ export const MINIMAX_SPEC: SessionSpec = {
 };
 
 export const LINGXI_SPEC: SessionSpec = {
-  id: 'lingxi', label: 'WPS 灵犀', capabilities: ['backfill'],
-  roots: (env = process.env) => [path.join(APPDATA(env), 'WPS 灵犀', 'app-server-data', 'state', 'accounts')],
-  match: f => f.endsWith('rollout.jsonl'),
+  id: 'lingxi', label: 'WPS 灵犀', capabilities: ['cacheTokens', 'backfill'],
+  roots: (env = process.env) => [
+    path.join(APPDATA(env), 'WPS 灵犀', 'app-server-data', 'state', 'accounts'),
+    path.join(HOME(env), '.office-raccoon', 'agent', 'log', 'sessions'),
+  ],
+  match: f => f.endsWith('rollout.jsonl') || (f.endsWith('.jsonl') && f.includes('sessions')),
   extract(row) {
-    const u = findDict(row, k => k === 'usage');
+    const data = row.data && typeof row.data === 'object' && !Array.isArray(row.data)
+      ? row.data as Record<string, unknown> : null;
+    const u = findDict(row, k => k === 'usage') ?? (data ? findDict(data, k => k === 'usage') : null);
     if (!u) return null;
-    const time = iso(row.create_time) ?? iso(findScalar(row, k => k === 'create_time'));
+    const time = iso(row.create_time) ?? iso(row.timestamp) ?? iso(findScalar(row, k => k === 'create_time'));
     if (!time) return null;
+    const model = String(row.model ?? data?.model ?? findScalar(row, k => k === 'model') ?? 'unknown');
+    const sid = row.session_id ?? row.acp_session_id ?? data?.request_session_id;
     return buildEvent({
-      spec: LINGXI_SPEC, model: String(row.model ?? findScalar(row, k => k === 'model') ?? 'unknown'), time,
-      input: num(u.input_tokens), output: num(u.output_tokens),
-      sessionId: typeof row.session_id === 'string' || typeof row.session_id === 'number' ? String(row.session_id) : null,
-      dedupe: String(row.id ?? `${row.session_id}:${time}:${u.total_tokens}`),
+      spec: LINGXI_SPEC, model, time,
+      input: num(u.input_tokens) ?? num(u.prompt_tokens),
+      output: num(u.output_tokens) ?? num(u.completion_tokens),
+      cacheRead: num(u.cached_tokens),
+      sessionId: typeof sid === 'string' || typeof sid === 'number' ? String(sid) : null,
+      dedupe: String(row.llm_call_id ?? row.id ?? `${sid}:${time}:${u.total_tokens}`),
       raw: row,
     });
   },

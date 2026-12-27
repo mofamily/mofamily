@@ -3,18 +3,13 @@
 // 只读、按字节游标消费完整行、dedupeKey 带消息 uuid 防重放，绝不修改会话文件。
 
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import { atomicWrite } from '@mofamily/kernel';
 import type { CallEvent } from '@mofamily/kernel';
 import type { SourceAdapter, AdapterResult } from './types.ts';
+import { homeOf, appDataOf } from '../env-paths.ts';
+import { readCursorState, writeCursorState, safeAdvanceOffset } from './state.ts';
 
-interface ClaudeState {
-  version: number;
-  files: Record<string, number>;
-}
-
-export function locateClaudeProjects(env: NodeJS.ProcessEnv = process.env, home: string = os.homedir()): string {
+export function locateClaudeProjects(env: NodeJS.ProcessEnv = process.env, home: string = homeOf(env)): string {
   return env.CLAUDE_DATA_DIR ? path.join(env.CLAUDE_DATA_DIR, 'projects') : path.join(home, '.claude', 'projects');
 }
 
@@ -84,12 +79,7 @@ export const claudeAdapter: SourceAdapter = {
     const projectsDir = locateClaudeProjects(env);
     const sessions = await listSessionFiles(projectsDir);
     if (!sessions.length) return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: 0 };
-    let state: ClaudeState = { version: 1, files: {} };
-    try {
-      const parsed = JSON.parse(await fs.readFile(stateFile, 'utf8')) as Partial<ClaudeState>;
-      if (parsed && typeof parsed === 'object' && parsed.files) state = { version: 1, files: parsed.files };
-    } catch { /* 无状态：从 0 开始，靠 dedupeKey 防重复 */ }
-
+    const state = await readCursorState(stateFile);
     const events: CallEvent[] = [];
     let badLines = 0;
     for (const { file, sessionId } of sessions) {
@@ -100,17 +90,19 @@ export const claudeAdapter: SourceAdapter = {
       const chunk = bytes.subarray(offset);
       const lastNewline = chunk.lastIndexOf(0x0a);
       if (lastNewline < 0) continue;
+      let suspicious = 0;
+      let emittedFromFile = 0;
       for (const line of chunk.subarray(0, lastNewline + 1).toString('utf8').split('\n')) {
         const trimmed = line.trim();
         if (!trimmed) continue;
         const event = parseLine(trimmed, sessionId);
-        if (!event) { badLines++; continue; }
-        events.push(event);
+        if (event) { events.push(event); emittedFromFile++; }
+        else { badLines++; if (trimmed.startsWith('{')) suspicious++; }
       }
-      state.files[file] = offset + lastNewline + 1;
+      state.files[file] = safeAdvanceOffset(offset, lastNewline, suspicious, emittedFromFile);
     }
     const written = await ledger.insertEvents(events);
-    await atomicWrite(stateFile, JSON.stringify(state, null, 2));
+    await writeCursorState(stateFile, state);
     return { ok: true, emitted: events.length, inserted: written.inserted, duplicates: written.duplicates, rows: sessions.length + badLines };
   },
 };

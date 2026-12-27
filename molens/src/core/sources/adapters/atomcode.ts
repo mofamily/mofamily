@@ -4,19 +4,13 @@
 // 在来源能力卡如实标注「估算上下文用量，非精确请求计量」，绝不按猜测拆分输入/输出。
 
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import { atomicWrite } from '@mofamily/kernel';
 import type { CallEvent } from '@mofamily/kernel';
 import type { SourceAdapter, AdapterResult } from './types.ts';
+import { homeOf, appDataOf } from '../env-paths.ts';
+import { readCursorState, writeCursorState } from './state.ts';
 
-interface AtomState {
-  version: number;
-  /** 文件 → 上次已采的最大 estimated_tokens（首轮播种基线，不回填历史）。 */
-  files: Record<string, number>;
-}
-
-export function locateAtomCodeDatalog(env: NodeJS.ProcessEnv = process.env, home: string = os.homedir()): string {
+export function locateAtomCodeDatalog(env: NodeJS.ProcessEnv = process.env, home: string = homeOf(env)): string {
   return env.ATOMCODE_DATA_DIR ? path.join(env.ATOMCODE_DATA_DIR, 'datalog') : path.join(home, '.atomcode', 'datalog');
 }
 
@@ -78,14 +72,9 @@ export const atomcodeAdapter: SourceAdapter = {
   async collect({ ledger, stateFile, env = process.env }): Promise<AdapterResult> {
     const files = await listBillFiles(locateAtomCodeDatalog(env));
     if (!files.length) return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: 0 };
-    let state: AtomState = { version: 1, files: {} };
-    try {
-      const parsed = JSON.parse(await fs.readFile(stateFile, 'utf8')) as Partial<AtomState>;
-      if (parsed && typeof parsed === 'object' && parsed.files) state = { version: 1, files: parsed.files };
-    } catch { /* 首轮播种基线，不回填历史估算 */ }
-
+    const state = await readCursorState(stateFile);
     const events: CallEvent[] = [];
-    const next: AtomState['files'] = { ...state.files };
+    const next: Record<string, number> = { ...state.files };
     for (const file of files) {
       const info = await readBillFile(file);
       if (!info) continue;
@@ -104,7 +93,7 @@ export const atomcodeAdapter: SourceAdapter = {
       });
     }
     const written = await ledger.insertEvents(events);
-    await atomicWrite(stateFile, JSON.stringify({ version: 1, files: next }, null, 2));
+    await writeCursorState(stateFile, { version: 2, files: next });
     return { ok: true, emitted: events.length, inserted: written.inserted, duplicates: written.duplicates, rows: files.length };
   },
 };

@@ -4,13 +4,14 @@
 import { app, BrowserWindow, ipcMain, nativeTheme } from 'electron';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { defineCapability, register, heartbeat, unregister, productDir } from '@mofamily/kernel';
+import { defineCapability, register, heartbeat, unregister, productDir, atomicWrite } from '@mofamily/kernel';
 import { Ledger } from '../core/ledger.ts';
 import { ingestInbound, inboundDirOf, type IngestResult } from '../core/ingest.ts';
 import { ingestMofang, type MofangIngestResult } from '../core/sources/mofang.ts';
 import { ingestDsh, type DshIngestResult } from '../core/sources/dsh.ts';
 import { ingestCustomSources, type CustomIngestResult } from '../core/sources/custom.ts';
 import { ADAPTERS, probeAdapters, type AdapterResult } from '../core/sources/adapters/index.ts';
+import { homeOf, appDataOf } from '../core/sources/env-paths.ts';
 import { loadSettings, saveSettings, clampRetentionDays, clampPricingMode, clampSourceNavLayout, clampPriceUnit, clampTimePrecision, clampIngestInterval, RETENTION_DEFAULT, RETENTION_MIN, RETENTION_MAX } from '../core/settings.ts';
 import { findRule, type PriceRule } from '../core/pricing.ts';
 import { mergePricing, defaultPricingDoc } from '../core/default-pricing.ts';
@@ -43,6 +44,23 @@ app.on('second-instance', () => {
 /** 数据根：%APPDATA%\MoFamily\molens；MOLENS_DATA_DIR 可覆盖（测试/verify-ui 隔离）。 */
 const dataDir = process.env.MOLENS_DATA_DIR || productDir('molens');
 const ledger = await Ledger.open(path.join(dataDir, 'ledger.db'));
+// 一次性迁移：仅在 purge 成功时落标记，失败则下次启动重试，绝不因标记提前写入而永久跳过历史补齐
+const migrations: Array<[string, () => Promise<number>]> = [
+  ['gcswitch-purged.json', () => ledger.purgeSource('gcswitch')],
+  ['zcode-rollout-purged.json', () => ledger.purgeLegacyZcode()],
+  ['marvis-estimate-purged.json', () => ledger.purgeSource('marvis')],
+  ['lingxi-dualpath-purged.json', () => ledger.purgeSource('lingxi')],
+];
+for (const [flagName, run] of migrations) {
+  const flag = path.join(dataDir, flagName);
+  if (await fs.stat(flag).catch(() => null)) continue;
+  try {
+    const removed = await run();
+    await atomicWrite(flag, JSON.stringify({ removed, at: new Date().toISOString() }));
+  } catch (e) {
+    console.error(`[molens] 一次性迁移 ${flagName} 失败，下次启动重试：`, e);
+  }
+}
 const settings = await loadSettings(dataDir);
 let pricing: PricingDoc = await loadPricing(dataDir);
 ledger.setPricing(mergePricing(pricing, settings.defaultPricingMode));
@@ -244,7 +262,9 @@ ipcMain.handle('molens:summary', async (_event, options: unknown) => {
   const opts: SummaryOptions = typeof options === 'number'
     ? { days: clampDays(options, 7, 0) }
     : options && typeof options === 'object'
-      ? { ...sanitizeFilter(options as Record<string, unknown>), fillDays: (options as Record<string, unknown>).fillDays !== false }
+      ? { ...sanitizeFilter(options as Record<string, unknown>),
+        fillDays: (options as Record<string, unknown>).fillDays !== false,
+        breakdownBySource: (options as Record<string, unknown>).breakdownBySource === true }
       : { days: 7 };
   return ledger.summary(opts);
 });
@@ -277,8 +297,13 @@ ipcMain.handle('molens:pricing-init', async () => {
       seen.set(key, { upstream: row.upstream, model: row.model, calls: 1, tokens, cost: row.cost_amount ?? 0, suggested });
     }
   }
+  // 补充内置参考价目（本机未出现但已预置的模型），让初始化向导有完整可参考的价目清单
+  for (const r of defaults.rules) {
+    const key = `${r.upstream}::${r.model}`;
+    if (!seen.has(key)) seen.set(key, { upstream: r.upstream, model: r.model, calls: 0, tokens: 0, cost: 0, suggested: r });
+  }
   return {
-    models: [...seen.values()].sort((a, b) => b.calls - a.calls),
+    models: [...seen.values()].sort((a, b) => b.calls - a.calls || a.model.localeCompare(b.model)),
     snapshots: ledger.creditSnapshots(),
     mode: settings.defaultPricingMode,
   };
@@ -341,12 +366,16 @@ ipcMain.handle('molens:ingest-source', async (_event, sourceId: unknown) => {
   sourceStates[id] = { status: 'collecting', at: new Date().toISOString(), inserted: 0 };
   try {
     let inserted = 0;
+    let duplicates = 0;
+    let rows = 0;
     const adapter = ADAPTERS.find(a => a.id === id);
     if (adapter) {
       const located = await adapter.locate();
       if (located) {
         const res = await adapter.collect({ ledger, stateFile: path.join(dataDir, `${id}-state.json`), file: located });
         inserted = res.inserted;
+        duplicates = res.duplicates;
+        rows = res.rows;
       }
     } else if (id === 'bridge') {
       inserted = (await ingestInbound({ dataDir, ledger })).inserted;
@@ -361,7 +390,7 @@ ipcMain.handle('molens:ingest-source', async (_event, sourceId: unknown) => {
       inserted = res.inserted;
     }
     sourceStates[id] = { status: 'collected', at: new Date().toISOString(), inserted };
-    return { ok: true, inserted, status: 'collected', at: sourceStates[id].at };
+    return { ok: true, inserted, duplicates, rows, status: 'collected', at: sourceStates[id].at };
   } catch (error) {
     const message = (error as Error).message;
     sourceStates[id] = { status: 'failed', at: new Date().toISOString(), inserted: 0, error: message };
@@ -369,6 +398,7 @@ ipcMain.handle('molens:ingest-source', async (_event, sourceId: unknown) => {
   }
 });
 ipcMain.handle('molens:adapters-probe', async () => probeAdapters());
+ipcMain.handle('molens:env-paths', async () => ({ home: homeOf(), appData: appDataOf(), dataDir }));
 
 ipcMain.handle('molens:credits-get', async () => ({ snapshots: ledger.creditSnapshots(), events: ledger.creditEvents() }));
 ipcMain.handle('molens:credit-snapshot', async (_event, input: unknown) => {
@@ -446,6 +476,13 @@ ipcMain.handle('molens:settings-save', async (_event, input: unknown) => {
     followCurrentTime: patch.followCurrentTime === undefined ? settings.followCurrentTime : patch.followCurrentTime === true,
     ingestIntervalSec: clampIngestInterval(patch.ingestIntervalSec ?? settings.ingestIntervalSec),
     showLatency: patch.showLatency === undefined ? settings.showLatency : patch.showLatency !== false,
+    colorSlots: patch.colorSlots === undefined ? settings.colorSlots : (patch.colorSlots as Record<string, number>),
+    calendarFollowWindow: patch.calendarFollowWindow === undefined ? settings.calendarFollowWindow : patch.calendarFollowWindow === true,
+    calendarIntensityMetric: patch.calendarIntensityMetric === 'calls' || patch.calendarIntensityMetric === 'cost'
+      ? patch.calendarIntensityMetric : settings.calendarIntensityMetric,
+    sourceSort: patch.sourceSort === 'name' || patch.sourceSort === 'calls' ? patch.sourceSort : settings.sourceSort,
+    sourceRailWidth: patch.sourceRailWidth === undefined ? settings.sourceRailWidth
+      : Math.min(280, Math.max(140, Math.round(Number(patch.sourceRailWidth) || 158))),
   });
   Object.assign(settings, saved);
   ledger.setPricing(mergePricing(pricing, settings.defaultPricingMode));
