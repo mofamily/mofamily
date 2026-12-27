@@ -8,7 +8,6 @@ import { atomicWrite } from '@mofamily/kernel';
 import type { EventRow } from './ledger.ts';
 
 export type CostBasis = 'reported' | 'priced' | 'estimated';
-export type MetricKind = 'tokens' | 'cost' | 'points' | 'calls' | 'custom';
 
 export interface PriceRule {
   upstream: string;
@@ -42,35 +41,6 @@ export interface PricingStrategy {
   readonly name: string;
   compute(row: EventRow, rule: PriceRule | null, docVersion: number): MetricResult | null;
 }
-
-export interface MetricStrategy {
-  readonly kind: MetricKind;
-  label: string;
-  value(rows: EventRow[]): number;
-}
-
-export const METRIC_STRATEGIES: Record<MetricKind, MetricStrategy> = {
-  tokens: {
-    kind: 'tokens', label: 'Tokens',
-    value: rows => rows.reduce((sum, r) => sum + (r.tokens_in ?? 0) + (r.tokens_out ?? 0), 0),
-  },
-  cost: {
-    kind: 'cost', label: '成本',
-    value: rows => rows.reduce((sum, r) => sum + (r.cost_amount ?? 0), 0),
-  },
-  points: {
-    kind: 'points', label: '积分',
-    value: rows => rows.reduce((sum, r) => sum + (r.cost_amount ?? 0), 0),
-  },
-  calls: {
-    kind: 'calls', label: '调用次数',
-    value: rows => rows.length,
-  },
-  custom: {
-    kind: 'custom', label: '自定义',
-    value: rows => rows.length,
-  },
-};
 
 export class ReportedPricing implements PricingStrategy {
   readonly name = 'reported';
@@ -188,6 +158,47 @@ function matchModel(pattern: string, model: string): boolean {
   if (pattern === '*') return true;
   if (pattern.startsWith('*') && pattern.endsWith('*')) return model.includes(pattern.slice(1, -1));
   return pattern === model;
+}
+
+/**
+ * 模型 ID 归一化：大小写折叠、分隔符统一为 '-'、去掉厂商命名空间前缀（sn-）。
+ * 只用于「给本机模型找默认参考价」——**运行时计价仍走精确匹配**（findRule），不猜价。
+ */
+export function normalizeModelId(id: string): string {
+  return String(id).trim().toLowerCase()
+    .replace(/[._\s]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^sn-/, '');
+}
+
+/** 归一化后的模型匹配：只认 id 形态差异，不做前缀/子串模糊——版本不同宁可缺价目也不套错价。 */
+function matchNormalized(pattern: string, model: string): boolean {
+  if (pattern === '*') return true;
+  const wildcard = pattern.startsWith('*') && pattern.endsWith('*');
+  const core = wildcard ? pattern.slice(1, -1) : pattern;
+  const p = normalizeModelId(core);
+  const m = normalizeModelId(model);
+  return wildcard ? m.includes(p) : p === m;
+}
+
+/**
+ * 初始化取价：精确匹配优先，其次归一化匹配（认得各家的模型写法差异）。
+ * 例：账本里的 `MiniMax-M3.1-Flash` / `sn-minimax-m4` → 内置表的 `minimax-m3.1-flash` / `minimax-m4`。
+ * 归一化只用于**取默认参考价**；写入费率表时用的是账本里的原始 id，运行时仍精确匹配 ✓。
+ */
+export function findDefaultRule(doc: PricingDoc, row: { upstream: string; model: string; software?: string }): PriceRule | null {
+  const exact = findRule(doc, row as unknown as EventRow);
+  if (exact) return exact;
+  const upstream = normalizeModelId(row.upstream);
+  const matches = doc.rules.filter(rule => {
+    if (rule.upstream !== '*' && normalizeModelId(rule.upstream) !== upstream) return false;
+    if (rule.software && rule.software !== row.software) return false;
+    return matchNormalized(rule.model, row.model);
+  });
+  if (!matches.length) return null;
+  matches.sort((a, b) => scoreRule(b) - scoreRule(a)
+    || (b.effectiveFrom || '9999-12-31').localeCompare(a.effectiveFrom || '9999-12-31'));
+  return matches[0] ?? null;
 }
 
 /** 精确规则优先（software > 精确 upstream/model > 通配），再按生效时间过滤。 */

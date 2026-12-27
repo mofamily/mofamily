@@ -1,33 +1,59 @@
-// 内置默认价目（2026-12-24 优化）：只为常见/本机已出现模型提供可覆盖的参考单价，
+// 内置默认价目（2026-12-27）：**默认价目表是唯一真源**——`core/pricing/defaults-table.json`
+// （molens-pricing/v1 schema：可校验、可导出、可导入、随仓库版本化）。
+//
+// · 初始化向导「一键生成」直接导入本表；
+// · 「导出默认模板」导出的就是本表（可分发给别人导入）；
+// · 运行时不读任何外部软件的库、不联网、不上传——表就在墨镜自己的仓库里。
+//
+// 表里既有内置参考单价（每 1K tokens，USD 为主），也有本机常用档位（CNY）与免费档（0 价）。
 // 未命中时仍显示「缺价目」不猜数；用户可在设置中切换 defaultPricingMode=missing 完全关闭默认价目。
-// 单价单位：每 1K tokens，币种 CNY；带 (默认) 口径，不伪装成实付。
 
 import type { PricingDoc, PriceRule } from './pricing.ts';
-import { BUILTIN_MODEL_PRICING } from './builtin-model-pricing.ts';
+import table from './pricing/defaults-table.json' with { type: 'json' };
 
-const BASE = '2020-01-01';
-
-function rule(upstream: string, model: string, inputPer1K: number, outputPer1K: number, currency = 'CNY'): PriceRule {
-  return { upstream, model, effectiveFrom: BASE, currency, inputPer1K, outputPer1K };
+interface TableRule {
+  upstream: string;
+  model: string;
+  software?: string;
+  effectiveFrom?: string;
+  effectiveTo?: string;
+  currency: string;
+  inputPer1K: number;
+  outputPer1K: number;
+  cacheReadPer1K?: number | null;
+  cacheWritePer1K?: number | null;
+  reasoningPer1K?: number | null;
+  pointsPer1K?: number | null;
 }
 
-export const DEFAULT_PRICING_RULES: PriceRule[] = [
-  // 免费档：明确 0 价，不再误报缺价目
-  rule('opencode', 'opencode/hy4-flash-free', 0, 0),
-  rule('opencode', 'opencode/beam-free', 0, 0),
-  rule('opencode', 'opencode/deepseek-v4.1-flash-free', 0, 0),
-  rule('opencode', 'opencode/nemotron-3.5-super-vl-free', 0, 0),
-  rule('*', '*free*', 0, 0),
-  // 本机已出现的付费/计费模型（参考默认价，可由用户规则覆盖）
-  rule('atomcode', 'glm5.3-flash', 0.002, 0.006),
-  rule('atomcode', 'Qwen4-35B-A3B', 0.002, 0.006),
-  rule('atomcode', 'qwen3.8-27b', 0.002, 0.006),
-  rule('opencode', 'opencode/big-pickle', 0.002, 0.006),
-  rule('opencode', 'opencode/deepseek-v4.1-flash', 0.001, 0.004),
-  rule('deepseek-official', 'deepseek-v4-flash', 0.001, 0.004),
-  rule('mofang', 'sensenova-6.8-flash', 0.002, 0.006),
-  ...BUILTIN_MODEL_PRICING,
-];
+interface DefaultsTable {
+  schema: string;
+  version: number;
+  unit: string;
+  currency: string;
+  exportedAt?: string;
+  scope: string;
+  note?: string;
+  rules: TableRule[];
+}
+
+const DEFAULTS_TABLE = table as unknown as DefaultsTable;
+
+/** 表 → 内部规则（null 的可选价目字段按「未填」处理，不当 0）。 */
+export const DEFAULT_PRICING_RULES: PriceRule[] = DEFAULTS_TABLE.rules.map(r => ({
+  upstream: r.upstream,
+  model: r.model,
+  ...(r.software ? { software: r.software } : {}),
+  effectiveFrom: r.effectiveFrom || '2020-01-01',
+  ...(r.effectiveTo ? { effectiveTo: r.effectiveTo } : {}),
+  currency: r.currency || DEFAULTS_TABLE.currency,
+  inputPer1K: r.inputPer1K,
+  outputPer1K: r.outputPer1K,
+  ...(r.cacheReadPer1K !== null && r.cacheReadPer1K !== undefined ? { cacheReadPer1K: r.cacheReadPer1K } : {}),
+  ...(r.cacheWritePer1K !== null && r.cacheWritePer1K !== undefined ? { cacheWritePer1K: r.cacheWritePer1K } : {}),
+  ...(r.reasoningPer1K !== null && r.reasoningPer1K !== undefined ? { reasoningPer1K: r.reasoningPer1K } : {}),
+  ...(r.pointsPer1K !== null && r.pointsPer1K !== undefined ? { pointsPer1K: r.pointsPer1K } : {}),
+}));
 
 export function defaultPricingDoc(): PricingDoc {
   return { version: 1, rules: DEFAULT_PRICING_RULES.map(r => ({ ...r })) };
