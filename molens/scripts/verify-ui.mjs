@@ -147,7 +147,27 @@ try {
   report('ledger.db 统计渲染', /ledger\.db/.test(String(statsLine)), String(statsLine).trim().slice(0, 80));
   const total = Number(await evaluate(`document.querySelectorAll('.usage-view .metric-card')[0]?.querySelector('.metric-value')?.textContent ?? '0'`) ?? 0);
   report('自动采集入账', total === 3, `调用量 ${total}`);
+  // 通知中心（U-13）：启动期的「采集完成」必须能到 UI——
+  // 主进程的首轮采集发生在页面加载完之前，那次推送会被丢弃（preload 的 ipcRenderer.on 还没注册），
+  // 靠渲染层的兜底轮询补上；这里守的就是这条链路。
+  const notifBadge = await waitFor(`document.querySelector('.notif-bell .notif-unread')?.textContent ?? ''`, '通知角标', 20000).catch(() => '');
+  report('通知中心：启动期采集完成即点亮角标', String(notifBadge).trim() === '1', `角标「${String(notifBadge).trim()}」`);
   report('品牌图标与中英文上下排版', await evaluate(`getComputedStyle(document.querySelector('.brand-copy')).flexDirection === 'column' && document.querySelector('.brand-mark')?.getAttribute('viewBox') === '0 0 32 32'`));
+  // 采集进度：主进程保留最近一次进度（首启全量回填时推送），UI 用它显示「回填到第几款适配器」
+  const prog = await evaluate(`(async () => await window.molens.ingestProgressGet())()`);
+  report('采集进度通道可用（首启回填进度实时反馈）', Boolean(prog) && Number(prog.total) > 0,
+    prog ? `阶段 ${prog.phase} · 适配器 ${prog.done}/${prog.total} · 已入账 ${prog.inserted} 条${prog.backfill ? ' · 首启回填' : ''}` : '无');
+  // KPI 双口径：输入/输出 与「含缓存读总消耗」（= cc-switch 口径），两个数必须同时在页面上
+  report('KPI 双口径（含缓存读总消耗，与 cc-switch 对账口径）', await evaluate(`(() => {
+    const text = document.querySelector('.usage-view .metrics')?.textContent ?? '';
+    return /Tokens/.test(text) && /含缓存读总消耗/.test(text);
+  })()`));
+  // P3-1 骨架屏：数据到位后不得残留骨架（骨架只在「首次加载且无数据」时出现）
+  report('骨架屏：数据到位后无骨架残留', await evaluate(`!document.querySelector('.skeleton-wrap')`));
+  // 已有数据时刷新不闪白：旧 KPI 仍在（骨架不替换已有数据）
+  await evaluate(`[...document.querySelectorAll('.app-header button')].find(b => b.textContent.trim() === '刷新')?.click()`);
+  await sleep(150);
+  report('刷新不闪白：旧 KPI 仍在（不换成骨架）', await evaluate(`document.querySelectorAll('.usage-view .metric-card').length >= 3 && !document.querySelector('.skeleton-wrap')`));
   report('KPI 四卡 + 12 月块固定日历', await evaluate(`document.querySelectorAll('.usage-view .metric-card').length === 4 && document.querySelectorAll('.heatmap-view .month-block').length === 12`),
     await evaluate(`document.querySelectorAll('.usage-view .metric-card').length + ' KPI / ' + document.querySelectorAll('.heatmap-view .month-block').length + ' 月块'`));
   report('日期控件 + 全部选项 + 来源导航', await evaluate(`Boolean(document.querySelector('.usage-view .n-date-picker')) && [...document.querySelectorAll('.usage-view .filter-row .n-button')].some(b => b.textContent.trim() === '全部') && document.querySelectorAll('.usage-view .source-item').length >= 2`));
@@ -267,15 +287,54 @@ try {
   })()`));
   await evaluate(`Array.from(document.querySelectorAll('.heatmap-view .head-actions .n-button')).find(b => b.textContent.includes('按月放大'))?.click()`);
   const zoomLayout = await evaluate(`(() => { const g = document.querySelector('.heatmap-view .zoom-grid'); const c = document.querySelector('.heatmap-view'); return g && c ? { gw: Math.round(g.getBoundingClientRect().width), cw: Math.round(c.getBoundingClientRect().width - 36) } : null; })()`);
-  const hasMonthSelect = await evaluate(`Boolean(document.querySelector('.heatmap-view .detail-toolbar .n-select'))`);
-  report('按月放大 7 列横向铺满 + 月份下拉', zoomLayout && zoomLayout.gw >= zoomLayout.cw - 50 && hasMonthSelect,
-    JSON.stringify(zoomLayout));
+  const monthControl = await evaluate(`(() => { const inp = document.querySelector('.heatmap-view .detail-toolbar .n-date-picker input'); return inp ? inp.value : null; })()`);
+  report('按月放大 7 列横向铺满 + 年月控件', zoomLayout && zoomLayout.gw >= zoomLayout.cw - 50 && /^\d{4}-\d{2}$/.test(monthControl ?? ''),
+    JSON.stringify({ ...zoomLayout, monthControl }));
   await evaluate(`document.querySelector('.heatmap-view .usage-main, .heatmap-view .zoom-cell')?.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true }))`);
   report('01:41 固定席位子格矩阵 + 自然铺开无滚动条', await evaluate(`(() => {
     const cells = document.querySelectorAll('.heatmap-view .zoom-cell .sub-grid').length;
     const sc = document.querySelector('.heatmap-view .detail-scroll');
     return cells > 0 && sc && getComputedStyle(sc).overflowY === 'visible' && sc.scrollHeight <= sc.clientHeight + 2;
   })()`));
+  // 年月控件（2026-12-27）：选月即按整月查询；切年保留月份
+  await evaluate(`document.querySelector('.heatmap-view .detail-toolbar .n-date-picker input')?.click()`);
+  await sleep(250);
+  report('年月控件可打开月份面板', await evaluate(`Boolean(document.querySelector('.n-date-panel--month'))`));
+  // 月份面板两列：左列年份（快速跳转）、右列 12 个月；选 3 月后点「确认」提交
+  await evaluate(`(() => {
+    const cols = document.querySelectorAll('.n-date-panel--month .n-date-panel-month-calendar__picker-col');
+    const months = cols[1]?.querySelectorAll('.n-date-panel-month-calendar__picker-col-item') ?? [];
+    months[2]?.click();
+  })()`);
+  await sleep(200);
+  await evaluate(`[...document.querySelectorAll('.n-date-panel--month .n-button')].find(b => b.textContent.trim() === '确认')?.click()`);
+  await sleep(400);
+  const marchLabel = await evaluate(`document.querySelector('.usage-view .win-label')?.textContent ?? ''`);
+  report('选 3 月 → 主筛选收窄到整月', /2026-03-01/.test(marchLabel) && /2026-03-31/.test(marchLabel), marchLabel);
+  try {
+    const pickedShot = await send('Page.captureScreenshot', { format: 'png' });
+    await fs.writeFile(path.join(os.tmpdir(), 'molens-v21-month-picked.png'), Buffer.from(pickedShot.data, 'base64'));
+  } catch { console.log('  [shot] 按月选中截图跳过'); }
+  if (await evaluate(`Boolean(document.querySelector('.n-date-panel--month'))`)) {
+    await evaluate(`document.querySelector('.heatmap-view .detail-toolbar .n-date-picker input')?.click()`);
+    await sleep(150);
+  }
+  await evaluate(`document.querySelector('.heatmap-view .view-switch .n-date-picker input')?.click()`);
+  await sleep(250);
+  await evaluate(`(() => {
+    const cells = [...document.querySelectorAll('.n-date-panel--month .n-date-panel-month-calendar__picker-col-item')];
+    cells.find(c => (c.textContent || '').includes('2025'))?.click();
+  })()`);
+  await sleep(400);
+  const yearApplied = await evaluate(`document.querySelector('.usage-view .win-label')?.textContent ?? ''`);
+  const keptMonth = await evaluate(`document.querySelector('.heatmap-view .detail-toolbar .n-date-picker input')?.value ?? ''`);
+  report('切年 2025 → 主筛选整年且月份保留 03', /2025-01-01/.test(yearApplied) && /2025-12-31/.test(yearApplied) && keptMonth === '2025-03',
+    JSON.stringify({ yearApplied, keptMonth }));
+  // 恢复现场：回到「近 7 天 + 今年 + 年总览」，后续断言依赖这份状态
+  await evaluate(`[...document.querySelectorAll('.usage-view .filter-row .n-button')].find(b => b.textContent.trim() === '近 7 天')?.click()`);
+  await sleep(400);
+  await evaluate(`Array.from(document.querySelectorAll('.heatmap-view .view-switch .n-button')).find(b => b.textContent.includes('年总览'))?.click()`);
+  await sleep(200);
   try {
     const zoomShot = await send('Page.captureScreenshot', { format: 'png' });
     await fs.writeFile(path.join(os.tmpdir(), 'molens-v21-month.png'), Buffer.from(zoomShot.data, 'base64'));
@@ -410,10 +469,56 @@ try {
     return dots.every(d => pts.has(Number(d.getAttribute('cx')).toFixed(1) + ',' + Number(d.getAttribute('cy')).toFixed(1)))
       && Math.min(...xs) >= 15 && Math.max(...xs) <= 985;
   })()`));
+  report('12-27 折线图左侧刻度轴与网格线对齐', await evaluate(`(() => {
+    const svg = document.querySelector('.heatmap-view .line-svg');
+    const ticks = [...document.querySelectorAll('.heatmap-view .y-tick')];
+    const grids = [...document.querySelectorAll('.heatmap-view .line-grid')];
+    if (!svg || ticks.length < 2 || !grids.length) return false;
+    const sr = svg.getBoundingClientRect();
+    return ticks.every(t => {
+      const r = t.getBoundingClientRect();
+      const cy = r.top + r.height / 2;
+      return grids.some(g => {
+        const y = Number(g.getAttribute('y1'));
+        return Math.abs((sr.top + (y / 160) * sr.height) - cy) <= 2;
+      });
+    });
+  })()`));
+  // 悬浮气泡：真实鼠标移到圆点上 → 气泡出现并带当日信息（旧版是左上角固定一行文字）
+  await evaluate(`(() => { document.querySelector('.heatmap-view .range-line')?.scrollIntoView({ block: 'center' }); })()`);
+  await sleep(400);
+  const dotXY = await evaluate(`(() => {
+    const dots = [...document.querySelectorAll('.heatmap-view .line-dot')];
+    // 只取**视口内**的圆点（否则鼠标事件落在视口外，气泡不会出现 → 假红）
+    const boxes = dots.map(d => d.getBoundingClientRect())
+      .filter(r => r.width > 0 && r.top > 60 && r.bottom < innerHeight - 60 && r.left > 0 && r.right < innerWidth);
+    if (!boxes.length) return null;
+    const pick = boxes[Math.floor(boxes.length / 2)];
+    return { x: Math.round(pick.left + pick.width / 2), y: Math.round(pick.top + pick.height / 2) };
+  })()`);
+  if (dotXY) await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: dotXY.x, y: dotXY.y });
+  await sleep(400);
+  report('12-27 折线悬浮气泡跟随鼠标', await evaluate(`(() => {
+    const t = document.querySelector('.heatmap-view .calendar-tip');
+    return Boolean(t) && /\\d{4}-\\d{2}-\\d{2}/.test(t.querySelector('.tip-head')?.textContent ?? '');
+  })()`));
+  report('12-27 旧版左上角固定信息行已移除', await evaluate(`!document.querySelector('.heatmap-view .line-tip-slot')`));
   await evaluate(`Array.from(document.querySelectorAll('.heatmap-view .range-summary .n-button')).find(b => b.textContent.includes('清除'))?.click()`);
   await evaluate(`Array.from(document.querySelectorAll('.usage-view .filter-row .n-button')).find(b => b.textContent.trim() === '近 7 天')?.click()`);
   await waitFor(`document.querySelector('.usage-view .win-label')?.textContent.includes('滚动窗口')`, '回到滚动窗口');
 
+  await evaluate(`Array.from(document.querySelectorAll('.data-section .n-button')).find(b => b.textContent.trim() === '接出方')?.click()`);
+  await waitFor(`document.querySelectorAll('.usage-view .rank-row').length >= 1`, '接出方榜单');
+  report('23:00 CodeArts 与 CodeBuddy 不再合并展示', await evaluate(`!(document.querySelector('.data-section')?.textContent ?? '').includes('CodeArts / CodeBuddy')`));
+  await evaluate(`document.querySelector('.usage-view .rank-row .rank-name')?.click()`);
+  await waitFor(`document.querySelectorAll('.downshift-bar .n-tag').length >= 1`, '下钻标记');
+  report('23:00 下钻明细非空', await evaluate(`!/没有符合条件的明细/.test(document.querySelector('.data-section')?.textContent ?? '')`));
+  await evaluate(`Array.from(document.querySelectorAll('.data-section .back-row .n-button')).find(b => b.textContent.includes('返回榜单'))?.click()`);
+  await waitFor(`document.querySelectorAll('.downshift-bar .n-tag').length === 0`, '返回榜单');
+  report('23:00 返回榜单恢复「接出方」而非固定「供应商/渠道」', await evaluate(`(() => {
+    const active = [...document.querySelectorAll('.data-section .n-button')].find(b => b.textContent.trim() === '接出方');
+    return Boolean(active) && !document.querySelector('.downshift-bar');
+  })()`));
   await evaluate(`Array.from(document.querySelectorAll('.data-section .n-button')).find(b => b.textContent.trim() === '模型')?.click()`);
   await waitFor(`document.querySelectorAll('.usage-view .rank-row').length >= 2`, '模型榜单');
   report('分布榜单分段切换 + 缓存命中列', /缓存命中/.test(String(await evaluate(`document.querySelector('.data-section thead')?.textContent ?? ''`))),
@@ -450,7 +555,19 @@ try {
   await waitFor(`document.querySelectorAll('.source-table tbody tr').length >= 3`, '预置 agent 清单加载');
 
   report('设置页内联两列分栏（非抽屉/弹窗）',
-    await evaluate(`Boolean(document.querySelector('.settings-nav')) && !document.querySelector('.n-drawer') && document.querySelectorAll('.settings-nav-item').length === 6`));
+    await evaluate(`Boolean(document.querySelector('.settings-nav')) && !document.querySelector('.n-drawer') && document.querySelectorAll('.settings-nav-item').length === 7`));
+  report('21:24 通用偏好独立拆分 + 去掉多余「设置」标题', await evaluate(`(() => {
+    const nav = document.querySelector('.settings-nav');
+    const items = [...document.querySelectorAll('.settings-nav-item')].map(b => b.textContent.trim());
+    const src = document.querySelector('.settings-content')?.textContent ?? '';
+    return Boolean(nav) && !document.querySelector('.settings-nav-title')
+      && items.includes('通用偏好') && !src.includes('来源导航位置');
+  })()`));
+  await evaluate(`document.querySelector('.notif-bell')?.click()`);
+  await waitFor(`Boolean(document.querySelector('.notif-drawer'))`, '通知抽屉展开');
+  report('21:24 通知抽屉避开 52px 标题栏', await evaluate(`getComputedStyle(document.querySelector('.notif-drawer')).top === '52px'`));
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
   report('02:11 四列状态 + 单采按钮 + enabled 来源不再误标', await evaluate(`(() => {
     const t = document.querySelector('.source-table');
     const head = t?.querySelector('thead')?.textContent ?? '';
@@ -459,6 +576,15 @@ try {
     return Boolean(t) && head.includes('适配状态') && head.includes('用量状态') && head.includes('接入状态') && head.includes('采集状态')
       && /单采/.test(txt) && /精确记录/.test(txt) && /估算记录/.test(txt)
       && firstRow.includes('已适配') && !firstRow.includes('未发现');
+  })()`));
+  report('21:35 来源表固定420px+分页+采集状态无「已接入」+圆角Tag', await evaluate(`(() => {
+    const wrap = document.querySelector('.source-wrap');
+    const ceils = [...document.querySelectorAll('.source-table tbody .col-collect')].map(c => c.textContent.trim());
+    const pager = wrap?.parentElement?.querySelector('.pager');
+    const tags = [...document.querySelectorAll('.source-table tbody .col-status .n-tag, .source-table tbody .col-usage .n-tag, .source-table tbody .col-access .n-tag, .source-table tbody .col-collect .n-tag')];
+    return Boolean(wrap && pager) && Math.round(wrap.getBoundingClientRect().height) === 420
+      && ceils.length > 0 && ceils.every(t => t !== '已接入')
+      && tags.length > 0 && tags.every(t => /n-tag--round/.test(t.className));
   })()`));
   report('10:21 纯色块图标触发 NColorPicker 完整渐变面板', await evaluate(`(() => {
     const btn = document.querySelector('.source-table tbody .n-color-picker');
@@ -494,14 +620,41 @@ try {
   report('预置 agent 清单 + 四列状态',
     settingRows >= 3 && /用量状态/.test(settingsText),
     `${settingRows} 行（隔离 HOME 仅内置来源，本机真实扫描另见设计文档 6.5 节）`);
-  report('v1.2 偏好与查询',
-    /自动采集周期/.test(settingsText) && /单价显示单位/.test(settingsText) && /显示延迟指标/.test(settingsText)
+  await evaluate(`[...document.querySelectorAll('.settings-nav-item')].find(b => b.textContent.includes('通用偏好'))?.click()`);
+  const prefsText = String(await evaluate(`document.querySelector('.settings-content')?.textContent ?? ''`) ?? '');
+  report('v1.2 偏好与查询（通用偏好独立 tab）',
+    /自动采集周期/.test(prefsText) && /单价显示单位/.test(prefsText) && /显示延迟指标/.test(prefsText)
+    && /日历跟随时间窗口/.test(prefsText) && /来源导航位置/.test(prefsText) && /界面字号/.test(prefsText)
     && /查询软件/.test(settingsText) && /口径说明/.test(settingsText) && !/导出默认模板/.test(settingsText));
+  console.log('  [zoom-diag]', JSON.stringify(await evaluate(`(() => document.querySelector('.settings-content .pref-row')?.outerHTML.slice(0, 400))()`)));
+  const zsel = await evaluate(`(() => { const row = [...document.querySelectorAll('.settings-content .pref-row')].find(r => r.textContent.includes('界面字号')); const r = row?.querySelector('.n-select')?.getBoundingClientRect(); return r ? { x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) } : null; })()`);
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: zsel.x, y: zsel.y, button: 'left', clickCount: 1 });
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: zsel.x, y: zsel.y, button: 'left', clickCount: 1 });
+  await waitFor(`[...document.querySelectorAll('.n-base-select-option')].some(e => e.textContent.includes('115%'))`, '字号选项');
+  await sleep(250); // 等 NSelect 下拉过渡结束，避免坐标漂移点空
+  const opt = await evaluate(`(() => { const e = [...document.querySelectorAll('.n-base-select-option')].find(x => x.textContent.includes('115%')); if (!e) return null; const r = e.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: opt.x, y: opt.y, button: 'left', clickCount: 1 });
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: opt.x, y: opt.y, button: 'left', clickCount: 1 });
+  await waitFor(`document.documentElement.style.zoom === '1.15'`, '字号生效', 5000);
+  report('21:55 界面字号配置生效（85%~135% 限幅）', await evaluate(`document.documentElement.style.zoom === '1.15'`));
+  await evaluate(`window.molens.settingsSave({ uiScale: 1 }); document.documentElement.style.zoom = '1';`);
+  await evaluate(`[...document.querySelectorAll('.settings-nav-item')].find(b => b.textContent.includes('数据来源'))?.click()`);
+  await waitFor(`document.querySelectorAll('.settings-extras tbody .col-idx').length > 0`, '来源表重载');
   report('22:30 费率序号非 NaN + 自定义来源可选适配器模板', await evaluate(`(() => {
     const idx = [...document.querySelectorAll('.settings-extras tbody .col-idx')].map(c => c.textContent.trim());
     const custom = document.querySelector('#sec-custom')?.textContent ?? '';
     return idx.length > 0 && !idx.some(v => /NaN/.test(v)) && /适配器模板|通用字段映射/.test(custom + document.querySelector('#sec-custom')?.parentElement?.textContent);
   })()`));
+  await evaluate(`[...document.querySelectorAll('.settings-nav-item')].find(b => b.textContent.includes('费率与定价'))?.click()`);
+  await waitFor(`Boolean(document.querySelector('#sec-pricing'))`, '费率页加载');
+  report('21:55 费率表固定 420px + 统一分页选项', await evaluate(`(() => {
+    const sec = document.querySelector('#sec-pricing');
+    const box = sec?.querySelector('.fixed-table');
+    return Boolean(sec && sec.querySelector('.pager'))
+      && (!box || Math.round(box.getBoundingClientRect().height) === 420);
+  })()`));
+  await evaluate(`[...document.querySelectorAll('.settings-nav-item')].find(b => b.textContent.includes('数据来源'))?.click()`);
+  await waitFor(`document.querySelectorAll('.settings-extras tbody .col-idx').length > 0`, '来源表重载');
   report('23:15 本机数据根与换机覆盖提示', await evaluate(`(() => {
     const t = document.querySelector('.settings-extras')?.textContent ?? '';
     return /本机数据根/.test(t) && /MOLENS_HOME/.test(t) && /自定义来源指定任意只读路径/.test(t);
@@ -514,7 +667,11 @@ try {
     const srcShot = await send('Page.captureScreenshot', { format: 'png' });
     await fs.writeFile(path.join(os.tmpdir(), 'molens-v11-sources.png'), Buffer.from(srcShot.data, 'base64'));
   } catch { console.log('  [shot] 来源表截图跳过'); }
-  report('02:11 14 款适配器 + marvis/lingma 已适配', /14 款专用适配器已实现并注册/.test(String(await evaluate(`document.querySelector('.settings-extras')?.textContent ?? ''`))));
+  report('02:11 15 款适配器（含 Qoder CN）+ marvis/lingma 已适配', /15 款专用适配器已实现并注册/.test(String(await evaluate(`document.querySelector('.settings-extras')?.textContent ?? ''`))));
+  report('12-27 Qoder CN 与 QoderWork CN 分列为两个来源', await evaluate(`(() => {
+    const names = [...document.querySelectorAll('.source-table tbody .col-name')].map(td => td.textContent.trim());
+    return names.includes('Qoder CN') && names.includes('QoderWork CN');
+  })()`));
   await evaluate(`[...document.querySelectorAll('.settings-nav-item')].find(b => b.textContent.includes('积分消耗'))?.click()`);
   await waitFor(`/不推算 token/.test(document.querySelector('.settings-extras')?.textContent ?? '')`, '积分消耗独立 tab');
   report('12:41 积分消耗独立 tab（纯本机统计）', await evaluate(`(() => {
@@ -535,13 +692,14 @@ try {
   report('10:37 颜色在表格内配置 + 跟随窗口开关', await evaluate(`(() => {
     const head = document.querySelector('.source-table thead')?.textContent ?? '';
     return head.includes('操作 / 色槽') && document.querySelectorAll('.source-table .n-color-picker').length > 0
-      && !document.querySelector('.color-map') && /日历跟随时间窗口/.test(document.querySelector('.settings-extras')?.textContent ?? '');
+      && !document.querySelector('.color-map');
   })()`));
-  report('00:38 自定义来源含字段映射与颜色列', await evaluate(`(() => {
+  report('21:55 自定义来源并入主表 + 类型列 + 添加表单保留', await evaluate(`(() => {
     const sec = document.querySelector('#sec-custom');
-    const head = sec?.querySelector('thead')?.textContent ?? '';
-    return Boolean(sec) && /字段映射/.test(sec.textContent ?? '')
-      && (!head || (head.includes('字段映射') && /颜色/.test(head)));
+    const head = document.querySelector('.source-table thead')?.textContent ?? '';
+    const kinds = [...document.querySelectorAll('.source-table tbody .col-kind')].map(c => c.textContent.trim());
+    return Boolean(sec) && !sec.querySelector('table') && /添加来源/.test(sec.textContent ?? '')
+      && head.includes('类型') && kinds.length > 0 && kinds.every(k => k === '预置' || k === '自定义');
   })()`));
   report('20.1~20.5 序号/固定列/口径截断/查询/二级tab/适配器状态', await evaluate(`(() => {
     const t = document.querySelector('.source-table');
@@ -550,7 +708,7 @@ try {
     return Boolean(t) && head.includes('#') && Boolean(cell) && cell.getAttribute('title')
       && Boolean(document.querySelector('.settings-extras .sub-tabs .sub-tab'))
       && /查询软件/.test(document.querySelector('.settings-extras')?.textContent ?? '')
-      && /14 款专用适配器已实现并注册/.test(document.querySelector('.settings-extras')?.textContent ?? '');
+      && /15 款专用适配器已实现并注册/.test(document.querySelector('.settings-extras')?.textContent ?? '');
   })()`));
 
   await evaluate(`Array.from(document.querySelectorAll('.settings-nav-item')).find(b => b.textContent.includes('清理策略'))?.click()`);
@@ -577,6 +735,21 @@ try {
   await evaluate(`Array.from(document.querySelectorAll('.settings-nav-item')).find(b => b.textContent.includes('关于'))?.click()`);
   await waitFor(`/关于墨镜/.test(document.querySelector('.settings-content')?.textContent ?? '')`, '关于页');
   report('关于页（红线 / 数据根 / 声明）', /永不上云/.test(String(await evaluate(`document.querySelector('.settings-content')?.textContent ?? ''`))));
+  // P3-3 账本管理：导出/导入区块 + 默认不含原始负载的说明
+  report('账本管理区块（导出 / 导入 / 原始负载开关）', await evaluate(`(() => {
+    const text = document.querySelector('.settings-content')?.textContent ?? '';
+    const buttons = [...document.querySelectorAll('.settings-content button')].map(b => b.textContent.trim());
+    return /账本管理/.test(text)
+      && buttons.some(b => b.includes('导出账本'))
+      && buttons.some(b => b.includes('导入账本'))
+      && /原始负载/.test(text);
+  })()`));
+  // 换机引导 + 原始负载瘦身入口
+  report('换机引导 + 明细原始负载瘦身入口', await evaluate(`(() => {
+    const text = document.querySelector('.settings-content')?.textContent ?? '';
+    const buttons = [...document.querySelectorAll('.settings-content button')].map(b => b.textContent.trim());
+    return /换机/.test(text) && buttons.some(b => b.includes('清除已存的原始负载'));
+  })()`));
 
   await evaluate(`Array.from(document.querySelectorAll('.app-header .n-button')).find(b => b.textContent.includes('跟随系统'))?.click()`);
   await waitFor(`[...document.querySelectorAll('.n-popselect-menu .n-base-select-option')].some(o => o.textContent.trim() === '深色')`, '主题菜单');
@@ -650,7 +823,10 @@ try {
     // 让表格只露出顶部 150px：此时外层**有**滚动余量（表格下半截还在视口下方）
     m.scrollTop = Math.max(0, ftTop - (mr.height - 150));
   })()`);
-  await sleep(300);
+  // 等外层的滚轮动量彻底停稳（否则上一段测试留下的缓动会带着外层再走十几像素 → 误判"外层被带动"）
+  await sleep(900);
+  await evaluate(`(() => { const m = document.querySelector('.usage-main'); if (m) m.scrollTop = m.scrollTop; })()`);
+  await sleep(250);
   const sd3 = await evaluate(`(() => {
     const m = document.querySelector('.usage-main');
     const ft = document.querySelector('.usage-view .fixed-table');
@@ -668,7 +844,7 @@ try {
     return { ft: Math.round(ft.scrollTop), main: Math.round(m.scrollTop) };
   })()`);
   report('滚轮接管：表有余量时表内滚轮不带动外层',
-    !!innerWheel && innerWheel.ft > 0 && Math.abs(innerWheel.main - outerBefore) <= 1,
+    !!innerWheel && innerWheel.ft > 0 && Math.abs(innerWheel.main - outerBefore) <= 2,
     `表 ${innerWheel?.ft ?? '?'}px，外层 ${outerBefore}→${innerWheel?.main ?? '?'}px`);
   await evaluate(`(() => { const ft = document.querySelector('.usage-view .fixed-table'); if (ft) ft.scrollTop = ft.scrollHeight; })()`);
   await sleep(200);
@@ -677,6 +853,30 @@ try {
   await sleep(400);
   const outerAfter2 = await evaluate(`Math.round(document.querySelector('.usage-main')?.scrollTop ?? -1)`);
   report('滚轮接管：表滚到底后滚轮继续滚外层', outerAfter2 > outerBefore2, `外层 ${outerBefore2}→${outerAfter2}px`);
+
+  // ── 通知中心（U-13）：采集完成要告知使用者，且留历史可回看 ──
+  report('通知中心：顶栏铃铛在位', await evaluate(`Boolean(document.querySelector('.notif-bell'))`));
+  const notifFile = path.join(dataDir, 'notifications.json');
+  const notifOnDisk = await fs.readFile(notifFile, 'utf8').then(t => JSON.parse(t)).catch(() => null);
+  report('通知中心：采集完成已落盘并留历史', Array.isArray(notifOnDisk) && notifOnDisk.some(n => n.title === '采集完成'),
+    Array.isArray(notifOnDisk) ? `${notifOnDisk.length} 条历史：${notifOnDisk.map(n => n.title).join('/')}` : '无 notifications.json');
+  await evaluate(`document.querySelector('.notif-bell')?.click()`);
+  await sleep(600);
+  const notifItems = Number(await evaluate(`document.querySelectorAll('.notif-item').length`) ?? 0);
+  report('通知中心：抽屉打开并列出历史条目', notifItems >= 1, `${notifItems} 条`);
+  const notifText = String(await evaluate(`document.querySelector('.notif-item')?.textContent ?? ''`) ?? '');
+  report('通知中心：条目含标题与详情', /采集完成/.test(notifText) && /新增/.test(notifText), notifText.replace(/\s+/g, ' ').slice(0, 80));
+  const badgeBefore = Number(await evaluate(`document.querySelector('.notif-bell .notif-unread')?.textContent ?? '0'`) ?? 0);
+  await evaluate(`(() => { const b = Array.from(document.querySelectorAll('.notif-toolbar .n-button')).find(x => x.textContent.includes('全部已读')); b?.click(); })()`);
+  await sleep(500);
+  const badgeAfter = Number(await evaluate(`document.querySelector('.notif-bell .notif-unread')?.textContent ?? '0'`) ?? 0);
+  report('通知中心：全部已读后未读角标归零', badgeBefore >= 1 && badgeAfter === 0, `${badgeBefore}→${badgeAfter}`);
+  await evaluate(`(() => { const b = Array.from(document.querySelectorAll('.notif-toolbar .n-button')).find(x => x.textContent.includes('清空历史')); b?.click(); })()`);
+  await sleep(500);
+  const cleared = Number(await evaluate(`document.querySelectorAll('.notif-item').length`) ?? -1);
+  report('通知中心：清空历史后列表为空', cleared === 0, `剩 ${cleared} 条`);
+  await evaluate(`document.querySelector('.n-drawer__close')?.click()`);
+  await sleep(300);
   const realErrors = consoleErrors.filter(e => !/GPU|cache|disk_cache|gpu_disk_cache|segment\.cc|Autofill|DevTools/i.test(e));
   report('全程无 renderer 错误', realErrors.length === 0, realErrors.slice(0, 3).join(' | '));
 } catch (e) {

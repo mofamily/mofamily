@@ -1,10 +1,10 @@
 <script setup lang="ts">
-// 来源与费率（2026-12-24 v1.2）：39 条预置 agent、L4 自定义来源、一键初始化、
-// 缓存三价 + 计价单位切换 + 定价表搜索筛选、模板 v1 严格导出/导入、采集周期与同步状态。
+// 来源与费率（2026-12-27）：38 个候选目录、15 款只读适配器、L4 自定义来源、一键初始化、
+// 缓存三价 + 计价单位切换 + 定价表搜索筛选、模板 v1 严格导出/导入、固定表高分页与同步状态。
 // 全部本地，绝不联网调价。
 
-import { ref, computed, inject, onMounted } from 'vue';
-import { NButton, NInput, NInputNumber, NSelect, NTag, NEmpty, NColorPicker } from 'naive-ui';
+import { ref, computed, inject, onMounted, onUnmounted, watch } from 'vue';
+import { NButton, NInput, NInputNumber, NSelect, NTag, NEmpty, NColorPicker, NCheckbox } from 'naive-ui';
 import {
   molensApi, fmtTime, fmtPercent,
   type SourceView, type SourceDocView, type CustomSourceView,
@@ -15,8 +15,8 @@ import { normalizeSoftware } from '../../../core/software.ts';
 import { resolveColorHex } from '../../../core/source-colors.ts';
 import { useUsageFilter } from '../composables/useUsageFilter.ts';
 
-const props = defineProps<{ wizardOnly?: boolean; creditsOnly?: boolean; pricingOnly?: boolean }>();
-const emit = defineEmits<{ (e: 'open-wizard'): void }>();
+const props = defineProps<{ wizardOnly?: boolean; creditsOnly?: boolean; pricingOnly?: boolean; prefsOnly?: boolean }>();
+const emit = defineEmits<{ (e: 'open-wizard'): void; (e: 'open-pricing'): void }>();
 const f = inject('usageFilter') as ReturnType<typeof useUsageFilter>;
 const settingsAction = inject('settingsAction', ref<string | null>(null));
 const settings = computed(() => f.settings.value);
@@ -48,15 +48,23 @@ const ADAPTER_TEMPLATES = [
 const customForm = ref({ label: '', path: '', format: 'jsonl' as 'jsonl' | 'json', mappingText: '', adapterId: '' });
 const initPreview = ref<PricingInitView | null>(null);
 const envPaths = ref<{ home: string; appData: string; dataDir: string } | null>(null);
-const initDraft = ref<Array<PriceRuleView & { calls: number; tokens: number }>>([]);
+/** 初始化向导的一行草稿：价格可为空（= 没有价目，不是 0 价）。 */
+type InitDraftRow = Omit<PriceRuleView, 'inputPer1K' | 'outputPer1K'>
+  & { inputPer1K?: number; outputPer1K?: number; calls: number; tokens: number; missing?: boolean };
+const initDraft = ref<InitDraftRow[]>([]);
+/** 内置默认价目表的条数（向导按钮上显示）。 */
+const defaultsCount = ref(0);
 const wizardPage = ref(1);
 const pageSize = ref<15 | 50 | 100 | 200 | 500 | 1000>(15);
 const initQuery = ref('');
 const initUpstream = ref<string | null>(null);
+/** 只看本机账本里出现过的模型（默认开）：内置参考价目有 200+ 条，本机没用过的不该占满表格。 */
+const initOnlyLocal = ref(true);
 const filteredInitDraft = computed(() => {
   const q = initQuery.value.trim().toLowerCase();
   return initDraft.value.filter(d =>
-    (!initUpstream.value || d.upstream === initUpstream.value)
+    (!initOnlyLocal.value || d.calls > 0)
+    && (!initUpstream.value || d.upstream === initUpstream.value)
     && (!q || `${d.upstream} ${d.model}`.toLowerCase().includes(q)));
 });
 const initUpstreamOptions = computed(() => [...new Set(initDraft.value.map(d => d.upstream))].sort().map(u => ({ label: u, value: u })));
@@ -66,7 +74,8 @@ const initCreditRows = ref<Array<{ provider: string; balance: number; unit: stri
 
 const filters = ref({ search: '', upstream: '', basis: 'all', effective: 'all', sort: 'calls' });
 const rulePage = ref(1);
-const RULE_PAGE_SIZE = 30;
+/** 每页条数（可调）——分页要名副其实：一页就是这些行，不另开表内滚动。 */
+const rulePageSize = ref<15 | 50 | 100 | 200 | 500 | 1000>(15);
 const importPreview = ref<PricingValidateView | null>(null);
 const importStrategy = ref<'skip' | 'overwrite'>('skip');
 const fileInput = ref<HTMLInputElement | null>(null);
@@ -124,8 +133,10 @@ const filteredRules = computed(() => {
     });
 });
 
-const pagedRules = computed(() => filteredRules.value.slice((rulePage.value - 1) * RULE_PAGE_SIZE, rulePage.value * RULE_PAGE_SIZE));
-const rulePages = computed(() => Math.max(1, Math.ceil(filteredRules.value.length / RULE_PAGE_SIZE)));
+const pagedRules = computed(() => filteredRules.value.slice((rulePage.value - 1) * rulePageSize.value, rulePage.value * rulePageSize.value));
+const rulePages = computed(() => Math.max(1, Math.ceil(filteredRules.value.length / rulePageSize.value)));
+// 过滤条件变了就回到第一页（否则可能停在越界页上，看起来像"没数据"）
+watch(filteredRules, () => { rulePage.value = 1; });
 
 function fmtUnitPrice(per1K?: number | null): string {
   return per1K === undefined || per1K === null ? '—' : String(Math.round(per1K * unitFactor.value * 1e6) / 1e6);
@@ -135,6 +146,14 @@ function toStored(display?: number | null): number | undefined {
 }
 function fromStored(stored?: number | null): number | null {
   return stored === undefined || stored === null ? null : Math.round(stored * unitFactor.value * 1e6) / 1e6;
+}
+
+/** 价格输入框的占位说明：缓存读/写按输入价回退、推理按输出价回退（口径见 core/pricing.ts）。 */
+function initPlaceholder(d: { missing?: boolean }, key: string): string {
+  if (d.missing) return '缺价目';
+  if (key === 'cacheReadPer1K' || key === 'cacheWritePer1K') return '= 输入价';
+  if (key === 'reasoningPer1K') return '= 输出价';
+  return '请输入';
 }
 
 async function load(): Promise<void> {
@@ -211,7 +230,32 @@ async function removeCustom(id: string): Promise<void> {
   catch (e) { error.value = (e as Error).message; }
 }
 
-async function addRule(): Promise<void> {
+/** 正在编辑的规则下标（null = 新增模式）。 */
+const editingRuleIndex = ref<number | null>(null);
+
+/** 点「编辑」：把该条规则载入上方表单，改完再保存。 */
+function editRule(rule: PriceRuleView, index: number): void {
+  editingRuleIndex.value = index;
+  ruleForm.value = {
+    upstream: rule.upstream,
+    model: rule.model,
+    currency: rule.currency || 'CNY',
+    input: fromStored(rule.inputPer1K) ?? 0,
+    output: fromStored(rule.outputPer1K) ?? 0,
+    cacheRead: fromStored(rule.cacheReadPer1K),
+    cacheWrite: fromStored(rule.cacheWritePer1K),
+    reasoning: fromStored(rule.reasoningPer1K),
+    points: fromStored(rule.pointsPer1K),
+  };
+  note.value = `正在编辑「${rule.upstream} / ${rule.model}」：改完点「保存修改」`;
+}
+
+function cancelEditRule(): void {
+  editingRuleIndex.value = null;
+  ruleForm.value = emptyRateForm();
+}
+
+async function saveRule(): Promise<void> {
   if (!ruleForm.value.upstream || !ruleForm.value.model) { error.value = '请先从下拉选择渠道与模型'; return; }
   error.value = '';
   try {
@@ -224,6 +268,15 @@ async function addRule(): Promise<void> {
       reasoningPer1K: toStored(ruleForm.value.reasoning),
       pointsPer1K: toStored(ruleForm.value.points),
     };
+    // 编辑模式：就地替换该条（历史账本不变）
+    if (editingRuleIndex.value !== null) {
+      const idx = editingRuleIndex.value;
+      const rules = pricing.value.rules.map((r, i) => (i === idx ? { ...newRule } : r));
+      pricing.value = await molensApi.pricingSave({ version: pricing.value.version + 1, rules });
+      cancelEditRule();
+      note.value = '费率规则已更新（历史账本不变）';
+      return;
+    }
     const dup = pricing.value.rules.some(r => r.upstream === newRule.upstream && r.model === newRule.model && (r.effectiveFrom ?? '') === (newRule.effectiveFrom ?? ''));
     if (dup) { error.value = '该渠道+模型+生效期的规则已存在，请直接修改或先删除旧规则'; return; }
     pricing.value = await molensApi.pricingSave({ version: pricing.value.version + 1, rules: [...pricing.value.rules, newRule] });
@@ -255,20 +308,45 @@ async function openInitWizard(): Promise<void> {
   error.value = '';
   try {
     initPreview.value = await molensApi.pricingInit();
+    // 内置表条数（按钮上显示，让人知道「导入内置价目表」导入的是多大一张表）
+    const t = await molensApi.pricingExport('defaults').catch(() => null);
+    defaultsCount.value = t?.rules.length ?? 0;
     wizardPage.value = 1;
     initDraft.value = initPreview.value.models.map(m => ({
-      ...(m.suggested ?? { upstream: m.upstream, model: m.model, currency: 'CNY', inputPer1K: 0, outputPer1K: 0 }),
+      // 没匹配到默认价目的模型：**价格留空**（不是 0）——0 在计价里等于「免费」，
+      // 而它其实是「没有价目」；留空 + 缺价目标记，写入时也会跳过 → 账本继续显示「—」，不假装免费。
+      ...(m.suggested ?? { upstream: m.upstream, model: m.model, currency: 'CNY' }),
       upstream: m.upstream, model: m.model, calls: m.calls, tokens: m.tokens,
+      missing: !m.suggested,
     }));
     initCreditRows.value = upstreamOptions.value.map(u => ({ provider: u.value, balance: 0, unit: 'points' }));
     note.value = '已生成费率草稿（含缓存三价）与余额登记行，可调整后一键写入；余额只需填写数字';
   } catch (e) { error.value = (e as Error).message; }
 }
 
+async function importDefaultsTable(): Promise<void> {
+  error.value = '';
+  try {
+    // 与「导入本地模板」同一条路：内置表 → 严格校验 → 差异预览 → 写入（已有规则不覆盖，用户的修改优先）
+    const res = await molensApi.pricingImportDefaults({ strategy: 'skip' });
+    if (!res.ok) { error.value = (res.errors ?? []).join(' | '); return; }
+    note.value = `已导入内置默认价目表：新增 ${res.added} · 跳过 ${res.skipped}（表内共 ${res.total ?? 0} 条）`
+      + '；本机用过但表里没有价的模型仍显示「—」，可在下面的草稿里手填后再写入';
+    await load();
+  } catch (e) { error.value = (e as Error).message; }
+}
+
 async function applyInitWizard(): Promise<void> {
   error.value = '';
   try {
-    const newRules: PriceRuleView[] = initDraft.value.filter(d => d.calls > 0).map(d => ({
+    // 只写「有价格」的规则：缺价目的行（价格为空）不写进费率表 → 账本里继续是「—」（不猜数也不假装免费）。
+    const hasPrice = (d: InitDraftRow): d is InitDraftRow & { inputPer1K: number; outputPer1K: number } =>
+      typeof d.inputPer1K === 'number' && typeof d.outputPer1K === 'number';
+    const priced = initDraft.value.filter(
+      (d): d is InitDraftRow & { inputPer1K: number; outputPer1K: number } => d.calls > 0 && hasPrice(d),
+    );
+    const skipped = initDraft.value.filter(d => d.calls > 0 && !hasPrice(d));
+    const newRules: PriceRuleView[] = priced.map(d => ({
       upstream: d.upstream, model: d.model, currency: d.currency,
       inputPer1K: d.inputPer1K, outputPer1K: d.outputPer1K,
       cacheReadPer1K: d.cacheReadPer1K, cacheWritePer1K: d.cacheWritePer1K, reasoningPer1K: d.reasoningPer1K,
@@ -277,7 +355,8 @@ async function applyInitWizard(): Promise<void> {
     const fresh = newRules.filter(r => { const k = `${r.upstream}::${r.model}::${r.effectiveFrom ?? ''}`; if (seen.has(k)) return false; seen.add(k); return true; });
     pricing.value = await molensApi.pricingSave({ version: pricing.value.version + 1, rules: [...pricing.value.rules, ...fresh] });
     initPreview.value = null;
-    note.value = `已写入 ${fresh.length} 条新费率（跳过 ${newRules.length - fresh.length} 条重复），可在下方继续微调`;
+    note.value = `已写入 ${fresh.length} 条新费率（跳过 ${newRules.length - fresh.length} 条重复）`
+      + (skipped.length ? `；${skipped.length} 个模型没有价目，未写入（账本里仍显示「—」，可在上面手填后再写）` : '');
   } catch (e) { error.value = (e as Error).message; }
 }
 
@@ -357,13 +436,21 @@ function jumpTo(id: typeof subTab.value): void {
   document.getElementById(`sec-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
+const sourcePage = ref(1);
 const filteredSources = computed(() => {
   const q = sourceSearch.value.trim().toLowerCase();
   if (!q) return sources.value;
-  return sources.value.filter(s => `${s.label} ${s.note ?? ''} ${adapterStatus(s).label} ${usageStatus(s).label} ${accessStatus(s).label} ${collectStatus(s).label} ${(detailMap.value.get(s.id)?.paths ?? s.paths).join(' ')}`.toLowerCase().includes(q));
+  return sources.value.filter(s => `${s.label} ${s.id.startsWith('custom-') ? '自定义' : '预置'} ${s.note ?? ''} ${adapterStatus(s).label} ${usageStatus(s).label} ${accessStatus(s).label} ${collectStatus(s).label} ${(detailMap.value.get(s.id)?.paths ?? s.paths).join(' ')}`.toLowerCase().includes(q));
 });
+/** 已实现并注册的专用适配器数量：跟随来源清单自动算，避免文案与注册表脱节。 */
+const adapterCount = computed(() => sources.value.filter(s => s.adapterImplemented).length);
+const sourcePages = computed(() => Math.max(1, Math.ceil(filteredSources.value.length / pageSize.value)));
+const pagedSources = computed(() => filteredSources.value.slice((sourcePage.value - 1) * pageSize.value, sourcePage.value * pageSize.value));
+watch(sourceSearch, () => { sourcePage.value = 1; });
 
-const sourceStates = ref<Record<string, { status: 'collecting' | 'collected' | 'failed'; at: string; inserted: number; error?: string }>>({});
+const sourceStates = ref<Record<string, { status: 'collecting' | 'collected' | 'failed'; at: string; inserted: number; skipped?: boolean; error?: string }>>({});
+/** 采集状态轮询句柄（主进程每轮采集都更新 source-states ⇒ 界面上的状态是活的）。 */
+let liveTimer: number | null = null;
 
 type StatusTag = { label: string; type: 'success' | 'warning' | 'default' | 'info' | 'error' };
 
@@ -388,18 +475,27 @@ function accessStatus(s: SourceView): StatusTag {
   return (s.enabled || st || recent) ? { label: '已接入', type: 'success' } : { label: '未接入', type: 'default' };
 }
 
-/** ④ 采集状态：最近采集运行结果。 */
+/**
+ * ④ 采集状态：最近一轮采集的结果。
+ * 口径修正（2026-12-27）：**不能拿「本轮新增 > 0」当「采过」**——
+ * 稳态下每轮都没有新数据（增量游标已追平），旧口径会永远显示「未采集」，
+ * 而实际上这个源早就有几十年的数据。改成看「这一轮跑没跑过 / 采到没采到」。
+ */
 function collectStatus(s: SourceView): StatusTag {
   const st = sourceStates.value[s.id];
   if (st?.status === 'collecting') return { label: '采集中', type: 'info' };
   if (st?.status === 'failed') return { label: '采集失败', type: 'error' };
   const recent = settings.value?.lastIngest?.adapters?.find(a => a.id === s.id);
-  if (s.enabled || s.adapterImplemented) {
-    const hasCollected = (st?.status === 'collected' && st.inserted > 0) || (recent && recent.inserted > 0);
-    if (hasCollected) return { label: '已采集', type: 'success' };
-    if (st || recent) return { label: '已接入', type: 'success' };
-    return { label: '未采集', type: 'default' };
+  if (st?.status === 'collected') {
+    if (st.skipped) return { label: '源未变化', type: 'default' };
+    if (st.inserted > 0) return { label: `已采集 +${st.inserted}`, type: 'success' };
+    return { label: '已采集（无新增）', type: 'success' };
   }
+  if (recent) {
+    if (recent.inserted > 0) return { label: `已采集 +${recent.inserted}`, type: 'success' };
+    return { label: '已采集（无新增）', type: 'success' };
+  }
+  if (s.enabled || s.adapterImplemented) return { label: '未采集', type: 'default' };
   return { label: '—', type: 'default' };
 }
 
@@ -424,12 +520,55 @@ onMounted(async () => {
   envPaths.value = await molensApi.envPaths().catch(() => null);
   await load();
   if (props.wizardOnly) await openInitWizard();
+  // 采集状态是「活的」：主进程每轮采集都会更新 source-states ⇒ 这里定时拉一次，
+  // 免得页面停在一轮之前的结果上（用户看到的「未采集/未接入」就是这么来的）。
+  liveTimer = window.setInterval(() => {
+    void molensApi.sourceStates().then(next => { sourceStates.value = next; }).catch(() => {});
+  }, 5000);
 });
+onUnmounted(() => { if (liveTimer) window.clearInterval(liveTimer); });
 </script>
 
 <template>
   <div class="settings-extras">
-    <template v-if="!wizardOnly && !creditsOnly && !pricingOnly">
+    <template v-if="prefsOnly">
+      <div class="pref-grid">
+        <div class="pref-item">
+          <span class="pref-label">自动采集周期</span>
+          <NSelect :value="settings?.ingestIntervalSec ?? 15" size="tiny" style="width: 92px"
+            :options="[{ label: '15 秒', value: 15 }, { label: '60 秒', value: 60 }, { label: '300 秒', value: 300 }]"
+            @update:value="(v: 15 | 60 | 300) => setPreference({ ingestIntervalSec: v })" />
+        </div>
+        <div class="pref-item">
+          <span class="pref-label">时间精度</span>
+          <NSelect :value="settings?.timePrecision ?? 'day'" size="tiny" style="width: 108px"
+            :options="[{ label: '到日', value: 'day' }, { label: '到时分', value: 'minute' }]"
+            @update:value="(v: 'day' | 'minute') => setPreference({ timePrecision: v })" />
+        </div>
+        <div class="pref-item">
+          <span class="pref-label">单价显示单位</span>
+          <NSelect :value="settings?.priceUnit ?? 'per1K'" size="tiny" style="width: 108px"
+            :options="[{ label: '每 1K', value: 'per1K' }, { label: '每百万', value: 'per1M' }]"
+            @update:value="(v: 'per1K' | 'per1M') => setPreference({ priceUnit: v })" />
+        </div>
+        <div class="pref-item">
+          <label class="pref-label"><input type="checkbox"
+            :checked="settings?.showLatency !== false"
+            @change="setPreference({ showLatency: ($event.target as HTMLInputElement).checked })" /> 显示延迟指标</label>
+        </div>
+        <div class="pref-item">
+          <label class="pref-label"><input type="checkbox"
+            :checked="settings?.calendarFollowWindow === true"
+            @change="setPreference({ calendarFollowWindow: ($event.target as HTMLInputElement).checked })" /> 日历跟随时间窗口</label>
+        </div>
+        <div class="pref-item pref-sync">
+          <span class="pref-label">最近同步</span>
+          <span class="mono">{{ settings?.lastIngest ? `${fmtTime(settings.lastIngest.at)} · ${settings.lastIngest.ok ? `+${settings.lastIngest.inserted} 条` : '失败'}`
+            : '等待首轮采集' }}</span>
+        </div>
+      </div>
+    </template>
+    <template v-if="!wizardOnly && !creditsOnly && !pricingOnly && !prefsOnly">
     <div class="sub-tabs" role="tablist">
       <button v-for="t in SUB_TABS" :key="t.key" class="sub-tab" :class="{ active: subTab === t.key }"
         @click="jumpTo(t.key)">{{ t.label }}</button>
@@ -437,46 +576,10 @@ onMounted(async () => {
     <p v-if="error" class="error">{{ error }}</p>
     <p v-if="note" class="ok">{{ note }}</p>
 
-    <div class="pref-grid">
-      <div class="pref-item">
-        <span class="pref-label">自动采集周期</span>
-        <NSelect :value="settings?.ingestIntervalSec ?? 15" size="tiny" style="width: 92px"
-          :options="[{ label: '15 秒', value: 15 }, { label: '60 秒', value: 60 }, { label: '300 秒', value: 300 }]"
-          @update:value="(v: 15 | 60 | 300) => setPreference({ ingestIntervalSec: v })" />
-      </div>
-      <div class="pref-item">
-        <span class="pref-label">时间精度</span>
-        <NSelect :value="settings?.timePrecision ?? 'day'" size="tiny" style="width: 108px"
-          :options="[{ label: '到日', value: 'day' }, { label: '到时分', value: 'minute' }]"
-          @update:value="(v: 'day' | 'minute') => setPreference({ timePrecision: v })" />
-      </div>
-      <div class="pref-item">
-        <span class="pref-label">单价显示单位</span>
-        <NSelect :value="settings?.priceUnit ?? 'per1K'" size="tiny" style="width: 108px"
-          :options="[{ label: '每 1K', value: 'per1K' }, { label: '每百万', value: 'per1M' }]"
-          @update:value="(v: 'per1K' | 'per1M') => setPreference({ priceUnit: v })" />
-      </div>
-      <div class="pref-item">
-        <label class="pref-label"><input type="checkbox"
-          :checked="settings?.showLatency !== false"
-          @change="setPreference({ showLatency: ($event.target as HTMLInputElement).checked })" /> 显示延迟指标</label>
-      </div>
-      <div class="pref-item">
-        <label class="pref-label"><input type="checkbox"
-          :checked="settings?.calendarFollowWindow === true"
-          @change="setPreference({ calendarFollowWindow: ($event.target as HTMLInputElement).checked })" /> 日历跟随时间窗口</label>
-      </div>
-      <div class="pref-item pref-sync">
-        <span class="pref-label">最近同步</span>
-        <span class="mono">{{ settings?.lastIngest ? `${fmtTime(settings.lastIngest.at)} · ${settings.lastIngest.ok ? `+${settings.lastIngest.inserted} 条` : '失败'}`
-          : '等待首轮采集' }}</span>
-      </div>
-    </div>
-
     <div class="section-head">
       <h3 class="seg-title" style="margin: 0">数据来源与能力</h3>
     </div>
-    <p class="note setting-hint">墨桥免费模型通路记账 + 14 款本机只读适配器（39 个候选 agent 中本机落盘者）+ 自定义来源模板。仅读取本机真实数据，绝不联网同步。</p>
+    <p class="note setting-hint">墨桥免费模型通路记账 + {{ adapterCount }} 款本机只读适配器（38 个候选 agent 中本机落盘者）+ 自定义来源模板。仅读取本机真实数据，绝不联网同步。</p>
     <p v-if="envPaths" class="note setting-hint mono">本机数据根：{{ envPaths.home }} · APPDATA：{{ envPaths.appData }} · 墨镜账本：{{ envPaths.dataDir }}（换机自动适配；可用 MOLENS_HOME / MOLENS_APPDATA 覆盖，或在下方自定义来源指定任意只读路径）</p>
 
     <div v-if="importPreview" class="wizard-card">
@@ -500,31 +603,38 @@ onMounted(async () => {
     <section id="sec-sources" class="anchor-section">
       <div class="rule-form filter-bar">
         <NInput v-model:value="sourceSearch" size="tiny" clearable placeholder="查询软件 / 状态 / 路径 / 口径说明" style="width: 300px" />
-        <span class="note">{{ filteredSources.length }} / {{ sources.length }} 个来源 · 14 款专用适配器已实现并注册（仅统计本地 Agent 用量，已剔除第三方汇总表）</span>
+        <span class="note">{{ filteredSources.length }} / {{ sources.length }} 个来源 · {{ adapterCount }} 款专用适配器已实现并注册（仅统计本地 Agent 用量，已剔除第三方汇总表）</span>
       </div>
       <div class="table-scroll fixed-table source-wrap">
         <table class="grid sticky-table source-table">
           <thead><tr>
-            <th class="col-idx">#</th><th class="col-name">软件</th><th class="col-status">适配状态</th>
+            <th class="col-idx">#</th><th class="col-name">软件</th><th class="col-kind">类型</th><th class="col-status">适配状态</th>
             <th class="col-usage">用量状态</th><th class="col-access">接入状态</th><th class="col-collect">采集状态</th>
             <th class="col-path">本机真实路径（只读）</th><th class="col-files">候选数据文件</th>
             <th class="col-caps">能力</th><th class="col-note">口径说明</th><th class="col-op">操作 / 色槽</th>
           </tr></thead>
           <tbody>
-            <tr v-for="(s, idx) in filteredSources" :key="s.id">
-              <td class="num col-idx">{{ idx + 1 }}</td>
+            <tr v-for="(s, idx) in pagedSources" :key="s.id">
+              <td class="num col-idx">{{ (sourcePage - 1) * pageSize + idx + 1 }}</td>
               <td class="col-name">{{ s.label }}</td>
+              <td class="col-kind">
+                <NTag size="tiny" :type="s.id.startsWith('custom-') ? 'warning' : 'default'" :bordered="false" round>
+                  {{ s.id.startsWith('custom-') ? '自定义' : '预置' }}
+                </NTag>
+              </td>
               <td class="col-status">
-                <NTag size="tiny" :type="adapterStatus(s).type" :bordered="false">{{ adapterStatus(s).label }}</NTag>
+                <NTag size="tiny" :type="adapterStatus(s).type" :bordered="false" round>{{ adapterStatus(s).label }}</NTag>
               </td>
               <td class="col-usage">
-                <NTag size="tiny" :type="usageStatus(s).type" :bordered="false">{{ usageStatus(s).label }}</NTag>
+                <NTag size="tiny" :type="usageStatus(s).type" :bordered="false" round>{{ usageStatus(s).label }}</NTag>
               </td>
               <td class="col-access">
-                <NTag size="tiny" :type="accessStatus(s).type" :bordered="false">{{ accessStatus(s).label }}</NTag>
+                <NTag size="tiny" :type="accessStatus(s).type" :bordered="false" round>{{ accessStatus(s).label }}</NTag>
               </td>
               <td class="col-collect">
-                <NTag size="tiny" :type="collectStatus(s).type" :bordered="false">{{ collectStatus(s).label }}</NTag>
+                <NTag size="tiny" :type="collectStatus(s).type" :bordered="false" round>
+                  <span v-if="collectStatus(s).label === '采集中'" class="status-pulse" />{{ collectStatus(s).label }}
+                </NTag>
               </td>
               <td class="mono col-path" :title="(detailMap.get(s.id)?.paths ?? s.paths).join(' ; ')">
                 {{ (detailMap.get(s.id)?.paths ?? s.paths).slice(0, 2).join(' ; ') || s.paths.join(' ; ') || '—' }}
@@ -543,6 +653,8 @@ onMounted(async () => {
                 <NButton v-else-if="detailMap.get(s.id)?.paths.length && !s.noUsage" size="tiny" quaternary
                   @click="useDetectedPath(s.label, detailMap.get(s.id)!.paths[0])">带入路径</NButton>
                 <span v-else class="note">—</span>
+                <NButton v-if="s.id.startsWith('custom-')" size="tiny" quaternary type="error"
+                  @click="removeCustom(s.id)">删除</NButton>
                 <NColorPicker size="small" :show-alpha="false" :modes="['hex']"
                   :value="resolveColorHex(s.id, settings?.colorSlots ?? {}, isDark())"
                   title="点击选择颜色"
@@ -552,11 +664,24 @@ onMounted(async () => {
           </tbody>
         </table>
       </div>
+      <div class="pager">
+        <span class="note">每页</span>
+        <NSelect :value="pageSize" size="tiny" style="width: 96px"
+          :options="[{ label: '15', value: 15 }, { label: '50', value: 50 }, { label: '100', value: 100 },
+            { label: '200', value: 200 }, { label: '500', value: 500 }, { label: '1000', value: 1000 }]"
+          @update:value="(v: 15 | 50 | 100 | 200 | 500 | 1000) => { pageSize = v; sourcePage = 1; }" />
+        <template v-if="sourcePages > 1">
+          <NButton size="tiny" :disabled="sourcePage <= 1" @click="sourcePage--">上一页</NButton>
+          <span class="note">第 {{ sourcePage }} / {{ sourcePages }} 页 · 共 {{ filteredSources.length }} 条</span>
+          <NButton size="tiny" :disabled="sourcePage >= sourcePages" @click="sourcePage++">下一页</NButton>
+        </template>
+        <span v-else class="note">共 {{ filteredSources.length }} 条</span>
+      </div>
     </section>
 
     <section id="sec-custom" class="anchor-section">
-    <h3 class="seg-title" style="margin-top: 18px">自定义来源（L4）</h3>
-    <p class="note setting-hint">只读 JSONL（字节游标消费完整行）或 JSON（数组 / events 数组，幂等入账），支持字段映射。</p>
+    <h3 class="seg-title" style="margin-top: 18px">添加自定义来源（L4）</h3>
+    <p class="note setting-hint">已添加的自定义来源统一并入上方来源表（标「自定义」），支持搜索、分页、单采、改色与删除。只读 JSONL（字节游标消费完整行）或 JSON（数组 / events 数组，幂等入账），支持字段映射。</p>
     <div class="rule-form">
       <NInput v-model:value="customForm.label" size="tiny" placeholder="来源名称" style="width: 120px" />
       <NInput v-model:value="customForm.path" size="tiny" placeholder="只读文件路径" style="width: 260px" />
@@ -566,27 +691,6 @@ onMounted(async () => {
         :options="[...ADAPTER_TEMPLATES]" title="选择已有适配器协议，填自己的路径即可解析；通用字段映射需自行配 mapping" />
       <NInput v-model:value="customForm.mappingText" size="tiny" placeholder="字段映射 JSON（通用模板用）" style="width: 210px" />
       <NButton size="tiny" type="primary" @click="addCustom">添加来源</NButton>
-    </div>
-    <div v-if="sourceDoc.custom.length" class="table-scroll fixed-table">
-      <table class="grid sticky-table">
-        <thead><tr><th class="col-idx">#</th><th>名称</th><th>格式</th><th>适配器模板</th><th>字段映射</th><th>路径（只读）</th><th class="col-op">操作 / 颜色</th></tr></thead>
-        <tbody>
-          <tr v-for="(c, idx) in sourceDoc.custom" :key="c.id">
-            <td class="num col-idx">{{ idx + 1 }}</td>
-            <td>{{ c.label }}</td><td class="mono">{{ c.format }}</td>
-            <td>{{ c.adapterId || '通用字段映射' }}</td>
-            <td class="mono" :title="c.mapping ? JSON.stringify(c.mapping) : '通用字段映射'">{{ c.mapping ? JSON.stringify(c.mapping).slice(0, 80) : '—（通用映射）' }}</td>
-            <td class="mono">{{ c.path }}</td>
-            <td class="col-op">
-              <NButton size="tiny" quaternary type="error" @click="removeCustom(c.id)">删除</NButton>
-              <NColorPicker size="small" :show-alpha="false" :modes="['hex']"
-                :value="resolveColorHex(c.id, settings?.colorSlots ?? {}, isDark())"
-                title="点击选择颜色"
-                @update:value="(v: string) => assignSourceColor(c.id, v)" />
-            </td>
-          </tr>
-        </tbody>
-      </table>
     </div>
     </section>
     </template>
@@ -613,7 +717,8 @@ onMounted(async () => {
       <NInputNumber v-model:value="ruleForm.cacheWrite" size="tiny" :placeholder="`缓存写/${unitName}（空回退）`" :min="0" :step="0.001" style="width: 145px" />
       <NInputNumber v-model:value="ruleForm.reasoning" size="tiny" :placeholder="`推理/${unitName}（空回退）`" :min="0" :step="0.001" style="width: 130px" />
       <NInputNumber v-model:value="ruleForm.points" size="tiny" placeholder="积分/1K（可选）" :min="0" :step="0.001" style="width: 120px" />
-      <NButton size="tiny" type="primary" @click="addRule">添加规则</NButton>
+      <NButton size="tiny" type="primary" @click="saveRule">{{ editingRuleIndex !== null ? '保存修改' : '添加规则' }}</NButton>
+      <NButton v-if="editingRuleIndex !== null" size="tiny" quaternary @click="cancelEditRule">取消编辑</NButton>
     </div>
 
     <div class="rule-form filter-bar">
@@ -636,7 +741,7 @@ onMounted(async () => {
           <th class="num">推理/{{ unitName }}</th><th class="num">缓存命中</th><th>生效</th><th class="col-op">操作</th></tr></thead>
         <tbody>
           <tr v-for="(r, idx) in pagedRules" :key="`${r.upstream}-${r.model}-${r._index}`">
-            <td class="num col-idx">{{ (rulePage - 1) * RULE_PAGE_SIZE + idx + 1 }}</td>
+            <td class="num col-idx">{{ (rulePage - 1) * rulePageSize + idx + 1 }}</td>
             <td>{{ r.upstream }}</td><td class="mono">{{ r.model }}</td><td>{{ r.currency }}</td>
             <td class="num mono">{{ fmtUnitPrice(r.inputPer1K) }}</td>
             <td class="num mono">{{ fmtUnitPrice(r.outputPer1K) }}</td>
@@ -645,12 +750,20 @@ onMounted(async () => {
             <td class="num mono">{{ fmtUnitPrice(r.reasoningPer1K) }}</td>
             <td class="num mono">{{ cacheHitRate(r.upstream, r.model) === null ? '—' : fmtPercent(cacheHitRate(r.upstream, r.model)!) }}</td>
             <td class="mono">{{ r.effectiveFrom || '长期' }}</td>
-            <td class="col-op"><NButton size="tiny" quaternary type="error" @click="removeRule(r._index)">删除</NButton></td>
+            <td class="col-op">
+              <NButton size="tiny" quaternary @click="editRule(r, r._index)">编辑</NButton>
+              <NButton size="tiny" quaternary type="error" @click="removeRule(r._index)">删除</NButton>
+            </td>
           </tr>
         </tbody>
       </table>
     </div>
-    <div v-if="rulePages > 1" class="pager">
+    <div class="pager">
+      <span class="note">每页</span>
+      <NSelect :value="rulePageSize" size="tiny" style="width: 96px"
+        :options="[{ label: '15', value: 15 }, { label: '50', value: 50 }, { label: '100', value: 100 },
+          { label: '200', value: 200 }, { label: '500', value: 500 }, { label: '1000', value: 1000 }]"
+        @update:value="(v: 15 | 50 | 100 | 200 | 500 | 1000) => { rulePageSize = v; rulePage = 1; }" />
       <NButton size="tiny" :disabled="rulePage <= 1" @click="rulePage--">上一页</NButton>
       <span class="note">第 {{ rulePage }} / {{ rulePages }} 页</span>
       <NButton size="tiny" :disabled="rulePage >= rulePages" @click="rulePage++">下一页</NButton>
@@ -666,14 +779,23 @@ onMounted(async () => {
       </div>
       <p class="note setting-hint">根据已采集账本自动生成费率草稿与余额登记行；这是初始化入口，不是日常配置页。仅写本地文件，不联网同步。</p>
       <div v-if="initDraft.length" class="wizard-card">
-        <div class="section-head"><h4 style="margin: 0; font-size: 13px">初始化向导 · 费率草稿（含缓存三价）</h4>
-          <div class="head-actions"><NButton size="tiny" type="primary" @click="applyInitWizard">写入初始化数据</NButton>
+        <div class="section-head"><h4 style="margin: 0; font-size: 13px">初始化向导 · 费率草稿（缺价目不参与计价）</h4>
+          <div class="head-actions">
+            <NButton size="tiny" title="把内置默认价目表整张写进费率表（走与「导入本地模板」同一套校验与差异预览）"
+              @click="importDefaultsTable">导入内置价目表（{{ defaultsCount }} 条）</NButton>
+            <NButton size="tiny" quaternary title="到「费率与定价」里查看/编辑刚导入的价格" @click="emit('open-pricing')">去费率表查看</NButton>
+            <NButton size="tiny" type="primary" title="只写入本机账本里用到、且表中有价的模型"
+              @click="applyInitWizard">写入初始化数据</NButton>
             <NButton size="tiny" quaternary @click="initDraft = []">取消</NButton></div>
         </div>
+        <p class="note setting-hint">价格按内置默认价目表填好（来源：墨镜自己的价目表，每 {{ unitName }} tokens）；
+          缓存读/写按输入价回退、推理按输出价回退。标「缺价目」的行是没有价格的——留空且不写入费率表，账本里继续显示「—」，不假装免费。
+          <b>首次使用</b>：点「导入内置价目表」把整张表写进费率表；只想给本机用到的模型写价，就用下面的草稿。</p>
         <div class="rule-form filter-bar">
           <NInput v-model:value="initQuery" size="tiny" clearable placeholder="查询渠道 / 模型" style="width: 220px" />
           <NSelect v-model:value="initUpstream" size="tiny" clearable placeholder="全部渠道" style="width: 150px"
             :options="initUpstreamOptions" />
+          <NCheckbox v-model:checked="initOnlyLocal" size="small">只看本机账本出现过的模型</NCheckbox>
           <NButton size="tiny" quaternary @click="initQuery = ''; initUpstream = null; wizardPage = 1">清空查询</NButton>
         </div>
         <div class="table-scroll" style="height: 420px; max-height: 420px; overflow: auto;">
@@ -681,12 +803,16 @@ onMounted(async () => {
             <thead><tr><th>渠道</th><th>模型</th><th class="num">调用</th><th class="num">输入/{{ unitName }}</th>
               <th class="num">输出/{{ unitName }}</th><th class="num">缓存读/{{ unitName }}</th><th class="num">缓存写/{{ unitName }}</th><th class="num">推理/{{ unitName }}</th></tr></thead>
             <tbody>
-              <tr v-for="d in pagedInitDraft" :key="`${d.upstream}::${d.model}`">
-                <td>{{ d.upstream }}</td><td class="mono">{{ d.model }}</td><td class="num mono">{{ d.calls }}</td>
+              <tr v-for="d in pagedInitDraft" :key="`${d.upstream}::${d.model}`" :class="{ 'row-missing': d.missing }">
+                <td>{{ d.upstream }}</td>
+                <td><span class="mono">{{ d.model }}</span><NTag v-if="d.missing" size="tiny" :bordered="false" type="warning" class="missing-tag">缺价目</NTag></td>
+                <td class="num mono">{{ d.calls }}</td>
                 <td v-for="key in ['inputPer1K','outputPer1K','cacheReadPer1K','cacheWritePer1K','reasoningPer1K']" :key="key" class="num">
                   <NInputNumber :value="fromStored((d as unknown as Record<string, number | null | undefined>)[key])"
-                    size="tiny" :min="0" :step="0.001" style="width: 86px"
-                    @update:value="(v: number | null) => { (d as unknown as Record<string, unknown>)[key] = toStored(v); }" />
+                    size="tiny" :min="0" :step="0.00001" style="width: 124px"
+                    :placeholder="initPlaceholder(d, key)"
+                    :title="fmtUnitPrice((d as unknown as Record<string, number | null | undefined>)[key])"
+                    @update:value="(v: number | null) => { (d as unknown as Record<string, unknown>)[key] = toStored(v); if (v !== null) d.missing = false; }" />
                 </td>
               </tr>
             </tbody>
@@ -761,7 +887,7 @@ onMounted(async () => {
 .settings-extras .sub-tab { border: 1px solid var(--line); border-radius: 8px; padding: 5px 12px; font-size: 12px; background: var(--panel); color: var(--ink); cursor: pointer; }
 .settings-extras .sub-tab.active { background: var(--primary-weak); border-color: var(--primary); color: var(--primary); font-weight: 600; }
 .settings-extras .anchor-section { scroll-margin-top: 52px; }
-.settings-extras .fixed-table { max-height: 420px; overflow: auto; }
+.settings-extras .fixed-table { height: 420px; max-height: 420px; overflow: auto; }
 .settings-extras .sticky-table { min-width: 1080px; border-collapse: separate; border-spacing: 0; }
 .settings-extras .sticky-table th, .settings-extras .sticky-table td { white-space: nowrap; }
 .settings-extras .sticky-table .col-idx { width: 44px; min-width: 44px; position: sticky; left: 0; z-index: 2; background: var(--panel2); }
@@ -771,10 +897,14 @@ onMounted(async () => {
 .settings-extras .sticky-table thead .col-idx,
 .settings-extras .sticky-table thead .col-name,
 .settings-extras .sticky-table thead .col-op { z-index: 5; background: var(--panel2); }
-/* 来源表：纵向仅由 .settings-content 统一滚动，表头 sticky 吸顶不随内容滚走；操作列加宽以完整容纳色槽下拉 */
-.settings-extras .source-wrap { max-height: none; overflow-x: auto; overflow-y: visible; }
-.settings-extras .source-table { min-width: 1820px; }
-.settings-extras .source-table .col-op { width: 140px; min-width: 140px; display: inline-flex; align-items: center; gap: 4px; }
+/* 来源表：固定 420px 高度 + 表内滚动 + 分页，表头 sticky 吸顶；操作列加宽以完整容纳颜色控件 */
+.settings-extras .source-wrap { height: 420px; max-height: 420px; overflow: auto; }
+.status-pulse { display: inline-block; width: 6px; height: 6px; margin-right: 4px; border-radius: 50%;
+  background: currentColor; vertical-align: middle; animation: status-pulse 1.2s ease-in-out infinite; }
+@keyframes status-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
+.settings-extras .source-table { min-width: 1940px; }
+.settings-extras .source-table .col-kind { width: 78px; min-width: 78px; }
+.settings-extras .source-table .col-op { width: 180px; min-width: 180px; display: inline-flex; align-items: center; gap: 4px; }
 .settings-extras .source-table thead th { position: sticky; top: 0; z-index: 8; background: var(--panel2); }
 /* 横向滚动时表头左右固定列与列内容保持同向吸附，不随滚动消失 */
 .settings-extras .source-table thead th.col-idx { left: 0; z-index: 9; }
@@ -792,4 +922,8 @@ onMounted(async () => {
 .settings-extras .source-table .col-files { width: 180px; min-width: 180px; overflow: hidden; text-overflow: ellipsis; }
 .settings-extras .source-table .col-caps { width: 170px; min-width: 170px; }
 .settings-extras .source-table .col-note { width: 280px; min-width: 280px; overflow: hidden; text-overflow: ellipsis; }
+/* 初始化向导的费率草稿：缺价目行底色区分 + 「缺价目」标记（与真免费档的 0 区分开） */
+.settings-extras .missing-tag { margin-left: 6px; }
+.settings-extras .grid tbody tr.row-missing td { background: var(--panel2); }
+.settings-extras .grid tbody tr.row-missing:hover td { background: var(--surface-hover); }
 </style>

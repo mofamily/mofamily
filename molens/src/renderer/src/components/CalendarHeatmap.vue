@@ -5,7 +5,7 @@
 // 来源矩阵：来源行 × 日期列紧凑热力矩阵；区间汇总：≤16 天堆叠柱，>16 天多折线（图例可显隐）
 
 import { ref, computed, inject, watch, onMounted } from 'vue';
-import { NButton, NSelect } from 'naive-ui';
+import { NButton, NDatePicker } from 'naive-ui';
 import { molensApi, fmtTokens, fmtCost, type SummaryView, type DimAggregateView } from '../api.ts';
 import { MIN_YEAR, MAX_YEAR, MIN_DATE, useUsageFilter } from '../composables/useUsageFilter.ts';
 import {
@@ -14,6 +14,8 @@ import {
 
 const props = defineProps<{
   year: number;
+  /** 月视图 / 来源矩阵当前查看的月（1–12），由父层唯一持有；切年时保留。 */
+  month: number;
   firstEventDay?: string | null;
   source?: string;
   winFrom?: string | null;
@@ -22,7 +24,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'update:year', year: number): void;
   (e: 'select-day', day: string): void;
-  (e: 'select-month', year: number, month: number): void;
+  (e: 'update:month', year: number, month: number): void;
   (e: 'select-range', from: string, to: string): void;
 }>();
 const f = inject('usageFilter') as ReturnType<typeof useUsageFilter>;
@@ -31,6 +33,7 @@ const SOURCE_LABEL: Record<string, string> = {
   workbuddy: 'WorkBuddy', codearts: 'CodeArts', minimax: 'MiniMax Code',
   qwen: '千问', lingxi: 'WPS 灵犀', claude: 'Claude Code', atomcode: 'AtomCode', codex: 'Codex',
   mofang: '墨坊', dsh: 'DSH', bridge: '墨桥', cagent: 'cagent', zcode: 'ZCode', autoclaw: 'AutoClaw',
+  qoder: 'Qoder', 'qoder-cn': 'Qoder CN', 'qoderwork-cn': 'QoderWork CN',
 };
 const SOURCE_ORDER = ['workbuddy', 'codearts', 'minimax', 'qwen', 'lingxi', 'claude', 'atomcode', 'codex'];
 const pad = (n: number) => String(n).padStart(2, '0');
@@ -39,8 +42,6 @@ const dayKey = (y: number, m: number, d: number) => `${y}-${pad(m)}-${pad(d)}`;
 const yearSummary = ref<SummaryView | null>(null);
 const loading = ref(false);
 const view = ref<'year' | 'month' | 'matrix'>('year');
-const zoomMonth = ref<number | null>(null);
-const matrixMonth = ref<number | null>(null);
 const selectedRange = ref<[string, string] | null>(null);
 const barMetric = ref<'tokens' | 'calls' | 'cost'>('tokens');
 const hoverIdx = ref<number | null>(null);
@@ -55,14 +56,16 @@ const followWindow = computed(() => f.settings.value?.calendarFollowWindow === t
 
 function sourceSlotOf(id: string): number {
   const v = slots.value[id];
-  if (v !== undefined && v >= 1 && v <= 8) return v;
+  if (typeof v === 'number' && v >= 1 && v <= 8) return v;
   const idx = SOURCE_ORDER.indexOf(id);
   return idx >= 0 ? idx + 1 : OTHER_SLOT;
 }
 
-const metricOfRow = (r: { calls: number; tokensIn: number; tokensOut: number; costTotal: number }) =>
-  calendarMetric.value === 'tokens' ? r.tokensIn + r.tokensOut
-    : calendarMetric.value === 'cost' ? r.costTotal : r.calls;
+/** 计量口径：兼容两种行形状——按日聚合（tokensIn/tokensOut）与按来源聚合（tokens 合计）。 */
+const metricOfRow = (r: { calls: number; tokens?: number; tokensIn?: number; tokensOut?: number; costTotal?: number }) =>
+  calendarMetric.value === 'tokens' ? (r.tokens ?? ((r.tokensIn ?? 0) + (r.tokensOut ?? 0)))
+    : calendarMetric.value === 'cost' ? (r.costTotal ?? 0) : r.calls;
+
 const metricOfDay = (d: DimAggregateView) => metricOfRow(d);
 
 async function loadYear(): Promise<void> {
@@ -82,6 +85,8 @@ async function loadYear(): Promise<void> {
 }
 onMounted(loadYear);
 watch(() => [props.year, props.source], loadYear);
+// 换年/换月后旧的日期区间不再属于当前视图：清掉，避免区间汇总显示另一段时间的 0 次空图。
+watch(() => [props.year, props.month], () => { selectedRange.value = null; });
 
 const dayMap = computed(() => {
   const map = new Map<string, DimAggregateView>();
@@ -126,7 +131,7 @@ const gridSlots = computed(() => {
   while (list.length % 12 !== 0) list.push(null);
   return list;
 });
-const zoomData = computed(() => months.value.find(m => m.month === zoomMonth.value) ?? null);
+const zoomData = computed(() => months.value.find(m => m.month === props.month) ?? null);
 
 /** 固定席位排序：槽位 1 永远在左上，未用席位留空。 */
 function sourcesOfDay(day: string) {
@@ -154,7 +159,7 @@ function monthTopSources(month: number, n: number) {
     .map(s => ({ ...s, color: colorOf(s.key), badge: badgeOf(s.key) }));
 }
 const legendSources = computed(() => props.year && Object.keys(slots.value).length
-  ? Object.entries(slots.value).sort((a, b) => a[1] - b[1]).map(([key, slot]) => ({ key, slot, color: colorOf(key), badge: badgeOf(key) }))
+  ? Object.entries(slots.value).sort((a, b) => Number(a[1]) - Number(b[1])).map(([key, slot]) => ({ key, slot, color: colorOf(key), badge: badgeOf(key) }))
   : SOURCE_ORDER.slice(0, 8).map((key, i) => ({ key, slot: i + 1, color: colorOf(key), badge: badgeOf(key) })));
 
 function inWindow(day: string): boolean {
@@ -319,12 +324,12 @@ const yScale = computed(() => {
 });
 /** Y 值 → SVG 纵坐标（0 在底部 150，刻度上限在 18）。 */
 const lineYValue = (v: number) => 150 - (v / yScale.value.top) * 132;
-/** 左侧刻度文字（跟随当前指标口径）。 */
+/** 左侧刻度文字（跟随当前指标口径）。Tokens 去多余小数（1.00M → 1M、5.0k → 5k）。 */
 function yTickLabel(v: number): string {
   if (v === 0) return '0';
-  if (barMetric.value === 'tokens') return fmtTokens(v);
+  if (barMetric.value === 'tokens') return fmtTokens(v).replace(/(\.\d*?)0+(?=[A-Za-z]|$)/, '$1').replace(/\.(?=[A-Za-z]|$)/, '');
   if (barMetric.value === 'cost') return fmtCost(v);
-  return `${Math.round(v)} 次`;
+  return String(Math.round(v));
 }
 function seriesPoints(s: { values: number[] }): string {
   return s.values.map((v, i) => `${lineX(i).toFixed(1)},${lineYValue(v).toFixed(1)}`).join(' ');
@@ -337,8 +342,7 @@ function toggleLine(key: string): void {
 
 /** P2 来源×日期矩阵（当前月份）。 */
 const matrixRows = computed(() => {
-  const month = matrixMonth.value ?? Math.min(12, new Date().getMonth() + 1);
-  const data = months.value.find(m => m.month === month);
+  const data = months.value.find(m => m.month === props.month);
   if (!data) return [];
   const keys = new Set<string>();
   for (const c of data.cells) for (const s of c?.bySource ?? []) keys.add(s.key);
@@ -359,14 +363,36 @@ const matrixRows = computed(() => {
   });
 });
 
-function switchView(v: typeof view.value): void {
-  view.value = v;
-  const curMonth = Math.max(1, Number(MAX_YEAR === props.year ? new Date().getMonth() + 1 : 12));
-  if (v === 'month' && zoomMonth.value === null) zoomMonth.value = curMonth;
-  if (v === 'matrix' && matrixMonth.value === null) matrixMonth.value = curMonth;
+const monthValue = computed(() => new Date(props.year, props.month - 1, 1).getTime());
+const yearValue = computed(() => new Date(props.year, 0, 1).getTime());
+/** 年份控件只允许账本覆盖范围（2022–今年），避免选到必然空的远古/未来年份。 */
+function yearDisabled(ts: number): boolean {
+  const y = new Date(ts).getFullYear();
+  return y < MIN_YEAR || y > MAX_YEAR;
 }
-function prevYear(): void { if (props.year > MIN_YEAR) { zoomMonth.value = null; emit('update:year', props.year - 1); } }
-function nextYear(): void { if (props.year < MAX_YEAR) { zoomMonth.value = null; emit('update:year', props.year + 1); } }
+/** 月份控件：早于账本起点、晚于本月置灰；其余月份可选，没数据就是空态。 */
+function monthDisabled(ts: number): boolean {
+  const d = new Date(ts);
+  const last = new Date(d.getFullYear(), d.getMonth() + 1, 0);
+  return last < new Date(`${MIN_DATE}T00:00:00`) || d > new Date();
+}
+function pickYear(value: unknown): void {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return;
+  const y = new Date(value).getFullYear();
+  if (y !== props.year) emit('update:year', y);
+}
+function pickMonth(value: unknown): void {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return;
+  const d = new Date(value);
+  const y = d.getFullYear();
+  const m = d.getMonth() + 1;
+  if (y !== props.year || m !== props.month) emit('update:month', y, m);
+}
+/** 视图切换只换展示角度，不改查询；带 month 时表示「跳到该月」并查询。 */
+function switchView(v: typeof view.value, month?: number): void {
+  view.value = v;
+  if (v === 'month' && month && month !== props.month) emit('update:month', props.year, month);
+}
 </script>
 
 <template>
@@ -382,9 +408,8 @@ function nextYear(): void { if (props.year < MAX_YEAR) { zoomMonth.value = null;
         <NButton size="tiny" quaternary :type="view === 'year' ? 'primary' : 'default'" @click="switchView('year')">年总览</NButton>
         <NButton size="tiny" quaternary :type="view === 'month' ? 'primary' : 'default'" @click="switchView('month')">按月放大</NButton>
         <NButton size="tiny" quaternary :type="view === 'matrix' ? 'primary' : 'default'" @click="switchView('matrix')">来源矩阵</NButton>
-        <NButton size="tiny" quaternary :disabled="year <= MIN_YEAR" title="最早 2022-11-30" @click="prevYear">‹</NButton>
-        <span class="mono year-label">{{ year }} 年</span>
-        <NButton size="tiny" quaternary :disabled="year >= MAX_YEAR" @click="nextYear">›</NButton>
+        <NDatePicker type="year" size="small" :value="yearValue" format="yyyy 年"
+          :clearable="false" :is-date-disabled="yearDisabled" style="width: 112px" @update:value="pickYear" />
       </div>
     </div>
 
@@ -401,7 +426,7 @@ function nextYear(): void { if (props.year < MAX_YEAR) { zoomMonth.value = null;
         <div v-if="b" class="month-block">
           <div class="month-head">
             <span class="mono">{{ b.label }}</span>
-            <NButton size="tiny" quaternary @click="zoomMonth = b.month; switchView('month')">{{ b.total }} 次</NButton>
+            <NButton size="tiny" quaternary @click="switchView('month', b.month)">{{ b.total }} 次</NButton>
           </div>
           <div class="month-dots">
             <span v-for="s in monthTopSources(b.month, 5)" :key="s.key" class="mini-dot"
@@ -429,9 +454,8 @@ function nextYear(): void { if (props.year < MAX_YEAR) { zoomMonth.value = null;
     <!-- 按月放大：固定席位子格矩阵 -->
     <div v-else-if="view === 'month'" class="month-detail">
       <div class="detail-toolbar">
-        <NSelect :value="zoomMonth" size="tiny" style="width: 112px"
-          :options="months.map(b => ({ label: `${b.month} 月`, value: b.month }))"
-          @update:value="(v: number) => zoomMonth = v" />
+        <NDatePicker type="month" size="small" :value="monthValue" format="yyyy-MM" :update-value-on-close="true"
+          :clearable="false" :is-date-disabled="monthDisabled" style="width: 122px" @update:value="pickMonth" />
         <span class="note">固定席位 · 强度按{{ calendarMetric === 'tokens' ? 'Tokens' : calendarMetric === 'cost' ? '成本' : '调用' }}（4 档）</span>
         <div class="metric-switch">
           <NButton v-for="m in (['tokens','calls','cost'] as const)" :key="m" size="tiny" quaternary
@@ -442,6 +466,9 @@ function nextYear(): void { if (props.year < MAX_YEAR) { zoomMonth.value = null;
             :title="`${SOURCE_LABEL[s.key] ?? s.key}（槽 ${s.slot}）`">{{ s.badge }}</span>
         </div>
       </div>
+      <p v-if="!loading && yearSummary && (!zoomData || !zoomData.total)" class="empty-year">
+        {{ year }}-{{ pad(month) }} 暂无调用记录
+      </p>
       <div class="detail-scroll">
         <div class="zoom-weekdays"><span v-for="w in ['一','二','三','四','五','六','日']" :key="w">{{ w }}</span></div>
         <div class="zoom-grid">
@@ -472,16 +499,15 @@ function nextYear(): void { if (props.year < MAX_YEAR) { zoomMonth.value = null;
     <!-- 来源×日期矩阵 -->
     <div v-else class="matrix-view">
       <div class="detail-toolbar">
-        <NSelect :value="matrixMonth" size="tiny" style="width: 112px"
-          :options="months.map(b => ({ label: `${b.month} 月`, value: b.month }))"
-          @update:value="(v: number) => matrixMonth = v" />
+        <NDatePicker type="month" size="small" :value="monthValue" format="yyyy-MM" :update-value-on-close="true"
+          :clearable="false" :is-date-disabled="monthDisabled" style="width: 122px" @update:value="pickMonth" />
         <span class="note">来源行 × 日期列 · 强度按{{ calendarMetric === 'tokens' ? 'Tokens' : calendarMetric === 'cost' ? '成本' : '调用' }}</span>
       </div>
       <div class="matrix-scroll">
         <div v-if="!matrixRows.length" class="note" style="padding: 20px">本月暂无已采集来源明细</div>
         <table v-else class="matrix-table">
           <thead><tr><th class="matrix-name">软件</th>
-            <th v-for="c in months.find(m => m.month === matrixMonth)?.cells ?? []" :key="c?.day ?? ''" class="matrix-day">{{ c ? c.day.slice(8) : '' }}</th>
+            <th v-for="c in months.find(m => m.month === month)?.cells ?? []" :key="c?.day ?? ''" class="matrix-day">{{ c ? c.day.slice(8) : '' }}</th>
           </tr></thead>
           <tbody>
             <tr v-for="r in matrixRows" :key="r.key">
@@ -621,8 +647,10 @@ function nextYear(): void { if (props.year < MAX_YEAR) { zoomMonth.value = null;
 .heatmap-view .day-subgrid.nine { grid-template-columns: repeat(3, 1fr); grid-template-rows: repeat(3, 1fr); }
 .heatmap-view .day-subgrid.quad { grid-template-columns: repeat(2, 1fr); grid-template-rows: repeat(2, 1fr); }
 .heatmap-view .day-subgrid.single { grid-template-columns: 1fr; }
-/* 放在默认规则之后，确保超宽容器下覆盖 display:none 与正方形格 */
-@container (min-width: 1500px) {
+/* 每日模型微色点：容器够宽（4 列及以上）就把日格改成 40px 横条并显示子格。
+   4 列时每月块约 265px、日格约 38px，3×3 微色点（~12px/个）放得下；
+   3 列（容器 <1080px）时日格只有 ~20px，确实放不下，仍只显示热力底色。 */
+@container (min-width: 1080px) {
   .heatmap-view .day-cell.has-data { aspect-ratio: auto; height: 40px; display: flex; align-items: center; justify-content: center; }
   .heatmap-view .day-subgrid { display: grid; }
 }

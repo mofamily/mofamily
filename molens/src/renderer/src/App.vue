@@ -9,8 +9,12 @@ import { familyThemeOverrides } from '../../../../docs/family/design/family-them
 import { useUsageFilter } from './composables/useUsageFilter.ts';
 import UsageView from './components/UsageView.vue';
 import SettingsView from './components/SettingsView.vue';
+import NotificationCenter from './components/NotificationCenter.vue';
 
 const f = useUsageFilter();
+watch(() => f.settings.value?.uiScale, scale => {
+  document.documentElement.style.zoom = String(scale ?? 1);
+});
 provide('usageFilter', f);
 const active = ref<'usage' | 'settings'>('usage');
 const settingsAction = ref<string | null>(null);
@@ -28,7 +32,7 @@ let usageScrollEl: HTMLElement | null = null;
  * 表现为「表格滚不动」——外层滚到头时甚至整个手势被吞掉。
  */
 function scrollableAncestor(target: EventTarget | null): HTMLElement | null {
-  let el = target instanceof Element ? target : null;
+  let el = target instanceof HTMLElement ? target : null;
   while (el && el !== document.body) {
     const overflowY = getComputedStyle(el).overflowY;
     if ((overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') && el.scrollHeight > el.clientHeight + 1) return el;
@@ -106,11 +110,13 @@ onMounted(async () => {
   usageScrollEl = document.querySelector('.usage-main');
   usageScrollEl?.addEventListener('wheel', scrollByWheel, { passive: false });
   bodyEl.value?.addEventListener('wheel', scrollByWheel, { passive: false });
+  f.startProgressWatch();          // 采集进度（首启全量回填的实时反馈）
   void f.loadSettings();
   void f.refresh();
 });
 onUnmounted(() => {
   f.stopFollowTimer();
+  f.stopProgressWatch();
   usageScrollEl?.removeEventListener('wheel', scrollByWheel);
   bodyEl.value?.removeEventListener('wheel', scrollByWheel);
   if (wheelFrame) cancelAnimationFrame(wheelFrame);
@@ -158,6 +164,7 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => ({
         </NButton>
         <NButton size="small" :loading="f.loading.value" @click="f.refresh">刷新</NButton>
         <NButton size="small" type="primary" :loading="f.ingesting.value" title="采集所有已接入来源（墨桥通路记账 + 本机适配器），完成后显示总新增与重放跳过数" @click="f.doIngest">全部采集</NButton>
+        <NotificationCenter />
         <NButton size="small" :type="active === 'settings' ? 'primary' : 'default'" quaternary
           title="设置" @click="active = active === 'settings' ? 'usage' : 'settings'">⚙ 设置</NButton>
         <NPopselect :value="choice" :options="[...themeOptions]" trigger="click" @update:value="(v: ThemeChoice) => setTheme(v)">

@@ -2,7 +2,7 @@
 // 新增：全部范围、来源导航（左侧/顶部可切换）、多选下钻（仅作用于明细）、默认价目口径。
 
 import { ref, computed } from 'vue';
-import { molensApi, type SummaryView, type SummaryFilterView, type EventRowView, type EventFilterView, type StatsView, type SettingsView } from '../api.ts';
+import { molensApi, type SummaryView, type SummaryFilterView, type EventRowView, type EventFilterView, type StatsView, type SettingsView, type IngestProgressView } from '../api.ts';
 
 export const MIN_DATE = '2022-11-30';
 export const MIN_YEAR = 2022;
@@ -46,6 +46,8 @@ export function useUsageFilter() {
   const status = ref<'all' | 'ok' | 'failed'>('all');
   const dimension = ref<'model' | 'upstream' | 'software' | 'day' | 'source'>('model');
   const calendarYear = ref<number>(MAX_YEAR);
+  /** 日历当前查看的月（1–12）：月视图与来源矩阵共用。切年不清空，越界月按空数据处理。 */
+  const calendarMonth = ref<number>(new Date().getMonth() + 1);
   const downshift = ref<string[]>([]);
   const sourceNavLayout = ref<'left' | 'top'>('left');
   const autoExpandedFrom = ref<number | null>(null);
@@ -79,7 +81,7 @@ export function useUsageFilter() {
     ...filterPayload.value,
     days: mode.value === 'all' ? 0 : mode.value === 'custom' ? 3650 : days.value,
     status: status.value,
-    limit: 1000,
+    limit: 0, // 0 = 不截断，与 summary 聚合口径一致，保证下钻命中全部明细
   }));
 
   async function loadRows(): Promise<void> {
@@ -146,6 +148,7 @@ export function useUsageFilter() {
     suppressAutoExpand.value = false;
     downshift.value = [];
     calendarYear.value = MAX_YEAR;
+    calendarMonth.value = new Date().getMonth() + 1;
     notice.value = '';
     void refresh();
   }
@@ -161,6 +164,8 @@ export function useUsageFilter() {
     downshift.value = [];
     const endYear = Number(to.value.slice(0, 4));
     if (endYear >= MIN_YEAR && endYear <= MAX_YEAR) calendarYear.value = endYear;
+    const endMonth = Number(to.value.slice(5, 7));
+    if (endMonth >= 1 && endMonth <= 12) calendarMonth.value = endMonth;
     void refresh();
   }
 
@@ -186,9 +191,13 @@ export function useUsageFilter() {
   }
 
   function selectMonth(year: number, month: number): void {
+    if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) return;
     const p = (n: number) => String(n).padStart(2, '0');
     const first = `${year}-${p(month)}-01`;
     const last = `${year}-${p(month)}-${p(new Date(year, month, 0).getDate())}`;
+    if (last < MIN_DATE) { notice.value = `最早只支持 ${MIN_DATE}（本地 AI Agent 用量起点）`; return; }
+    calendarYear.value = year;
+    calendarMonth.value = month;
     mode.value = 'custom';
     from.value = first < MIN_DATE ? MIN_DATE : first;
     to.value = last;
@@ -241,11 +250,28 @@ export function useUsageFilter() {
     }
   }
 
+  // ── 采集进度（2026-12-27）：首启全量回填时给 UI 实时反馈 ──
+  // 首启要把本机 agent 的历史一次读进来（实测 5 万条 / 几十秒），用户不该面对空白等待——
+  // 这里把主进程推送的进度挂成全局状态，用量页显示「回填到第几款适配器、已入账多少条」。
+  const ingestProgress = ref<IngestProgressView | null>(null);
+  let stopProgress: (() => void) | undefined;
+
+  function startProgressWatch(): void {
+    if (stopProgress) return;
+    stopProgress = molensApi.onIngestProgress(payload => { ingestProgress.value = payload; });
+    void molensApi.ingestProgressGet().then(p => { if (p) ingestProgress.value = p; }).catch(() => {});
+  }
+  function stopProgressWatch(): void {
+    stopProgress?.();
+    stopProgress = undefined;
+  }
+
   return {
-    mode, days, from, to, source, upstream, software, model, status, dimension, calendarYear,
+    mode, days, from, to, source, upstream, software, model, status, dimension, calendarYear, calendarMonth,
     downshift, sourceNavLayout, autoExpandedFrom, suppressAutoExpand, notice, error, loading, ingesting,
     summary, globalSummary, rows, stats, settings, filterPayload,
     refresh, setQuickDays, setCustomRange, setCalendarYear, selectDay, selectMonth, setSource,
     setDownshift, restoreRange, loadSettings, toggleSourceNavLayout, doIngest, stopFollowTimer, nowMinute,
+    ingestProgress, startProgressWatch, stopProgressWatch,
   };
 }

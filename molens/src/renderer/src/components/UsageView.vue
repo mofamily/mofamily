@@ -27,6 +27,7 @@ const SECTIONS = [
 ] as const;
 type SectionKey = typeof SECTIONS[number]['key'];
 const section = ref<SectionKey>('logs');
+const downshiftOrigin = ref<SectionKey>('upstream');
 const expandedRow = ref<string | null>(null);
 const page = ref(1);
 const pageSize = ref<15 | 50 | 100 | 200 | 500 | 1000>(15);
@@ -101,7 +102,10 @@ function toggleDownshift(key: string, switchToLogs = false): void {
   const tag = `${section.value}:${key}`;
   const set = new Set(f.downshift.value);
   if (set.has(tag)) set.delete(tag);
-  else set.add(tag);
+  else {
+    if (!set.size) downshiftOrigin.value = section.value;
+    set.add(tag);
+  }
   f.setDownshift([...set]);
   page.value = 1;
   if (switchToLogs) section.value = 'logs';
@@ -168,7 +172,7 @@ async function setTimePrecision(value: 'day' | 'minute'): Promise<void> {
   await molensApi.settingsSave({ timePrecision: value }).catch(() => {});
   if (f.settings.value) f.settings.value.timePrecision = value;
   dateRange.value = null;
-  notice.value = value === 'minute' ? '已切到时分精度，可选择具体时刻或勾选结束跟随当前' : '已切回到日精度';
+  f.notice.value = value === 'minute' ? '已切到时分精度，可选择具体时刻或勾选结束跟随当前' : '已切回到日精度';
 }
 
 async function setFollowCurrent(value: boolean): Promise<void> {
@@ -240,7 +244,8 @@ onUnmounted(() => scrollEl?.removeEventListener('scroll', onScroll));
             :type="f.mode.value === 'all' ? (opt.days === 0 ? 'primary' : 'default') : (f.mode.value === 'quick' && f.days.value === opt.days ? 'primary' : 'default')"
             quaternary @click="f.setQuickDays(opt.days)">{{ opt.label }}</NButton>
           <span class="filter-sep" />
-          <NDatePicker v-model:value="dateRange" :type="isMinute ? 'datetimerange' : 'daterange'" size="tiny" clearable separator="至"
+          <!-- dateRange 是字符串元组（value-format 决定），naive-ui 的 Value 类型不含字符串元组 → 这里做一次窄化 -->
+          <NDatePicker v-model:value="dateRange as never" :type="isMinute ? 'datetimerange' : 'daterange'" size="small" clearable separator="至"
             :value-format="isMinute ? 'yyyy-MM-dd HH:mm' : 'yyyy-MM-dd'" :format="isMinute ? 'yyyy-MM-dd HH:mm' : 'yyyy-MM-dd'"
             :style="`width: ${isMinute ? 330 : 248}px`" placeholder="选择起止日期" @update:value="onDateRange" />
           <NButton size="tiny" quaternary :title="isMinute ? '切换为到日筛选' : '切换为到时分筛选'"
@@ -264,16 +269,50 @@ onUnmounted(() => scrollEl?.removeEventListener('scroll', onScroll));
           {{ f.notice.value }}
           <NButton v-if="f.autoExpandedFrom.value" size="tiny" quaternary @click="f.restoreRange()">恢复近 {{ f.autoExpandedFrom.value }} 天</NButton>
         </p>
-        <p v-if="f.error.value" class="error">{{ f.error.value }}</p>
+        <p v-if="f.error.value" class="error">
+          {{ f.error.value }}
+          <NButton size="tiny" quaternary @click="f.refresh()">重试</NButton>
+        </p>
       </div>
 
       <div class="usage-body">
+        <!-- 采集进度（首启全量回填 / 每轮采集）：实时反馈，别让用户对着空白等待 -->
+        <div v-if="f.ingestProgress.value && f.ingestProgress.value.phase !== 'done'" class="ingest-progress" data-role="ingest-progress">
+          <div class="ip-head">
+            <span class="ip-title">
+              {{ f.ingestProgress.value.backfill ? '首次回填本机历史' : '正在采集' }}
+              · 适配器 {{ f.ingestProgress.value.done }}/{{ f.ingestProgress.value.total }}
+            </span>
+            <span class="ip-count">已入账 {{ fmtInt(f.ingestProgress.value.inserted) }} 条</span>
+          </div>
+          <div class="ip-bar">
+            <div class="ip-fill" :style="{ width: `${Math.min(100, Math.round((f.ingestProgress.value.done / Math.max(1, f.ingestProgress.value.total)) * 100))}%` }" />
+          </div>
+          <p class="ip-hint">首次运行会把本机各 agent 的历史调用一次读进来（数据不会丢，边读边入账）</p>
+        </div>
+        <!-- 已有数据时的刷新：顶部细进度条（不整页闪白） -->
+        <div v-if="f.loading.value && f.summary.value" class="refresh-bar" aria-hidden="true" />
         <p v-if="f.stats.value" class="stats-line mono">
           ledger.db：{{ f.stats.value.events }} 条事件 · 渠道 {{ f.stats.value.upstreams.length }} 个 · 来源 {{ f.stats.value.sources.length }} 个
           · 调用数 = 已接入来源的 API 请求数（非对话数）
         </p>
 
-        <template v-if="f.summary.value">
+        <!-- 首屏骨架：只在「首次加载且还没有任何数据」时出现（纯 CSS 动画，不引依赖）；
+             与空状态互斥——有骨架不显示 NEmpty，两者都空才显示空态。 -->
+        <div v-if="f.loading.value && !f.summary.value" class="skeleton-wrap" aria-busy="true" aria-label="加载中">
+          <div class="metrics">
+            <div v-for="i in 4" :key="`sk-card-${i}`" class="metric-card sk-card">
+              <span class="sk-line w38" /><span class="sk-line w64 sk-tall" /><span class="sk-line w52" />
+            </div>
+          </div>
+          <div class="section-card sk-table">
+            <div v-for="i in 5" :key="`sk-row-${i}`" class="sk-row">
+              <span class="sk-line w26" /><span class="sk-line w18" /><span class="sk-line w18" /><span class="sk-line w30" />
+            </div>
+          </div>
+        </div>
+
+        <template v-else-if="f.summary.value">
           <div class="metrics">
             <div class="metric-card">
               <span class="metric-label">调用量</span>
@@ -286,8 +325,10 @@ onUnmounted(() => scrollEl?.removeEventListener('scroll', onScroll));
                   <span class="metric-label">Tokens（输入 / 输出） <span class="sub-badge">悬浮看精确总量</span></span>
                   <span class="metric-value">{{ fmtTokens(f.summary.value.tokensIn) }} / {{ fmtTokens(f.summary.value.tokensOut) }}</span>
                   <span class="metric-sub">
-                    {{ f.summary.value.missingTokens }} 次未上报 Token（上游未提供 usage）
+                    含缓存读总消耗 {{ fmtTokens(f.summary.value.tokensIn + f.summary.value.tokensOut + f.summary.value.cacheTokens) }}
                     <span v-if="f.summary.value.cacheHitRate !== null"> · 缓存命中 {{ fmtPercent(f.summary.value.cacheHitRate) }}</span>
+                    <span class="sub-badge">与 cc-switch 同口径</span>
+                    <span v-if="f.summary.value.missingTokens > 0"> · {{ f.summary.value.missingTokens }} 次未上报 Token</span>
                   </span>
                 </div>
               </template>
@@ -297,6 +338,7 @@ onUnmounted(() => scrollEl?.removeEventListener('scroll', onScroll));
                 <span>输出：</span><b class="mono">{{ fmtInt(f.summary.value.tokensOut) }}</b>
                 <span>合计：</span><b class="mono">{{ fmtInt(f.summary.value.tokensIn + f.summary.value.tokensOut) }}</b>
                 <span>缓存读+写：</span><b class="mono">{{ fmtInt(f.summary.value.cacheTokens) }}</b>
+                <span>含缓存读总消耗：</span><b class="mono">{{ fmtInt(f.summary.value.tokensIn + f.summary.value.tokensOut + f.summary.value.cacheTokens) }}</b>
                 <span>未上报：</span><b class="mono">{{ f.summary.value.missingTokens }} 次</b>
               </div>
             </NTooltip>
@@ -314,11 +356,11 @@ onUnmounted(() => scrollEl?.removeEventListener('scroll', onScroll));
             </div>
           </div>
 
-          <CalendarHeatmap :year="f.calendarYear.value" :source="f.source.value" :first-event-day="f.stats.value?.firstTime?.slice(0, 10) ?? null"
+          <CalendarHeatmap :year="f.calendarYear.value" :month="f.calendarMonth.value" :source="f.source.value" :first-event-day="f.stats.value?.firstTime?.slice(0, 10) ?? null"
             :win-from="f.mode.value === 'all' ? MIN_DATE : f.from.value || MIN_DATE"
             :win-to="f.mode.value === 'all' ? todayLocal() : f.to.value || todayLocal()"
             @update:year="f.setCalendarYear"
-            @select-day="f.selectDay" @select-month="f.selectMonth"
+            @update:month="f.selectMonth"
             @select-range="f.setCustomRange" />
 
           <section class="section-card data-section">
@@ -379,7 +421,7 @@ onUnmounted(() => scrollEl?.removeEventListener('scroll', onScroll));
 
             <div v-else>
               <div v-if="downshiftSet.size" class="back-row">
-                <NButton size="tiny" quaternary @click="f.setDownshift([]); section = 'upstream'">← 返回榜单</NButton>
+                <NButton size="tiny" quaternary @click="f.setDownshift([]); section = downshiftOrigin">← 返回榜单</NButton>
                 <span class="note">当前显示已勾选项目的并集</span>
               </div>
               <NEmpty v-if="!filteredRows.length" description="没有符合条件的明细" size="small" />
@@ -483,11 +525,36 @@ onUnmounted(() => scrollEl?.removeEventListener('scroll', onScroll));
 .usage-view .follow-check { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); cursor: pointer; }
 .usage-view .notice-line { margin: 8px 0 0; font-size: 12px; color: var(--primary); display: flex; align-items: center; gap: 8px; }
 .usage-view .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 4px 0 14px; }
+/* 首屏骨架（纯 CSS 动画，不引依赖）：只在首次加载且无数据时出现；DOM 节点刻意少（4 卡 + 5 行） */
+.usage-view .skeleton-wrap { display: block; }
+.usage-view .sk-line { display: block; height: 10px; border-radius: 6px; background: var(--panel2); animation: sk-pulse 1.5s ease-in-out infinite; }
+.usage-view .sk-tall { height: 20px; }
+.usage-view .sk-card { gap: 8px; }
+.usage-view .sk-table { display: flex; flex-direction: column; gap: 10px; }
+.usage-view .sk-row { display: flex; gap: 12px; align-items: center; }
+.usage-view .w18 { width: 18%; } .usage-view .w26 { width: 26%; } .usage-view .w30 { width: 30%; }
+.usage-view .w38 { width: 38%; } .usage-view .w52 { width: 52%; } .usage-view .w64 { width: 64%; }
+@keyframes sk-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
+/* 已有数据时的刷新：顶部细进度条（不整页闪白） */
+.usage-view .refresh-bar { height: 2px; margin: 0 0 6px; border-radius: 2px; background: linear-gradient(90deg, var(--primary), transparent); animation: sk-breathe 1.2s ease-in-out infinite; }
+@keyframes sk-breathe { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .usage-view .sk-line, .usage-view .refresh-bar { animation: none; }
+}
 .usage-view .metric-card { border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; display: flex; flex-direction: column; gap: 5px; background: var(--panel); }
 .usage-view .metric-label { font-size: 12px; color: var(--muted); }
 .usage-view .sub-badge { font-size: 10px; opacity: .75; }
 .usage-view .metric-value { font-size: clamp(16px, 1.6vw, 22px); font-weight: 700; color: var(--ink); font-family: Consolas, monospace; }
 .usage-view .metric-sub { font-size: 11px; color: var(--faint); }
+/* 采集进度条（首启全量回填 / 每轮采集的实时反馈） */
+.usage-view .ingest-progress { margin: 0 0 10px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel-glass); }
+.usage-view .ip-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--ink); }
+.usage-view .ip-title { font-weight: 600; }
+.usage-view .ip-count { color: var(--muted); font-variant-numeric: tabular-nums; }
+.usage-view .ip-bar { margin-top: 7px; height: 6px; border-radius: 4px; background: var(--panel2); overflow: hidden; }
+.usage-view .ip-fill { height: 100%; border-radius: 4px; background: var(--primary); transition: width .25s ease; }
+.usage-view .ip-hint { margin: 6px 0 0; font-size: 11px; color: var(--faint); }
+@media (prefers-reduced-motion: reduce) { .usage-view .ip-fill { transition: none; } }
 /* Teleport 到 body，须使用全局选择器；变量挂 :root，浅/深色自动跟随 */
 .tip-grid { display: grid; grid-template-columns: auto auto; gap: 6px 18px; font-size: 12px; min-width: 200px; padding: 2px 4px; }
 .tip-grid .tip-head { grid-column: 1 / -1; font-weight: 600; color: var(--primary); border-bottom: 1px solid var(--line); padding-bottom: 6px; margin-bottom: 2px; }

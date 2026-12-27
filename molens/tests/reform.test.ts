@@ -21,6 +21,24 @@ import { marvisAdapter, lingmaAdapter, zcodeAdapter } from '../src/core/sources/
 import { makeSessionAdapter, CODEARTS_SPEC, QWEN_SPEC, MINIMAX_SPEC } from '../src/core/sources/adapters/session-specs.ts';
 import { ensureColorSlots, sourceSlot, sourceColorVar, sourceBadge, intensityOpacity, intensityTextVar } from '../src/core/source-colors.ts';
 import { readCursorState, writeCursorState, safeAdvanceOffset } from '../src/core/sources/adapters/state.ts';
+import type { SourceAdapter } from '../src/core/sources/adapters/types.ts';
+
+/**
+ * P3-2 两段式（read → 入账 → 推进游标）的等价封装：保持旧断言口径不变，
+ * 让测试继续检查「这一轮插了几条 / 幂等是否生效 / 游标是否推进」。
+ */
+async function collectRound(adapter: SourceAdapter, opts: { ledger: Ledger; stateFile?: string; env?: NodeJS.ProcessEnv; file?: string }) {
+  const read = await adapter.read({ stateFile: opts.stateFile ?? path.join(os.tmpdir(), 'molens-test-state.json'), env: opts.env, file: opts.file });
+  let inserted = 0;
+  let duplicates = 0;
+  if (read.events.length) {
+    const written = await opts.ledger.insertEvents(read.events);
+    inserted = written.inserted;
+    duplicates = written.duplicates;
+  }
+  if (read.state && opts.stateFile) await writeCursorState(opts.stateFile, read.state);
+  return { ok: read.ok, error: read.error, emitted: read.emitted, inserted, duplicates, rows: read.rows };
+}
 
 const now = () => new Date().toISOString();
 const dayOf = (offset = 0) => localDay(new Date(Date.now() - offset * 86400_000).toISOString());
@@ -42,6 +60,7 @@ test('扩展列与 raw_payload 完整保留，老库 ALTER 迁移后新列全 NU
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-reform-'));
   const file = path.join(dir, 'ledger.db');
   const ledger = await Ledger.open(file);
+  ledger.setKeepRawPayload(true);   // 账本默认不留原始负载；这里专门测「保留时扩展列与原始行完整」
   await ledger.insertEvents([fullEvent() as never]);
   const row = ledger.events({ days: 7 })[0];
   assert.equal(row.http_status, 200);
@@ -207,6 +226,7 @@ test('L4 自定义来源：JSONL 字节游标 + 完整行 + 坏行 + 幂等复�
       mapping: { model: 'm', upstream: 'u', time: 't', tokensIn: 'i', tokensOut: 'o' } },
   ];
   const ledger = await Ledger.open();
+  ledger.setKeepRawPayload(true);   // 账本默认不留原始负载；这里专门测「保留时完整行入库」
   const r1 = await ingestCustomSources({ dataDir: dir, ledger, configs: cfg });
   assert.equal(r1.inserted, 3, 'JSONL 2 完整行 + JSON 1 条');
   assert.equal(r1.badLines, 1, '坏行跳过，尾行等待');
@@ -287,7 +307,8 @@ test('v1.2：费率模板 v1 严格校验、导出与导入差异预览', async 
   const ok = validateTemplate(parsed);
   assert.equal(ok.ok, true, '默认模板合规');
   if (!ok.ok) return;
-  assert.equal(ok.doc.rules.length, 12);
+  // 默认模板现在是**墨镜自己的完整默认价目表**（src/core/pricing/defaults-table.json 的分发副本）
+  assert.ok(ok.doc.rules.length >= 272, `默认模板应覆盖完整默认价目（≥272 条），实际 ${ok.doc.rules.length}`);
   const exported = exportTemplate(ok.doc.rules, 'user');
   assert.equal(exported.schema, 'molens-pricing/v1');
   assert.equal(exported.unit, 'per1K');
@@ -364,7 +385,7 @@ test('v1.3：WorkBuddy 会话 jsonl rawUsage 精确统计 + 幂等', async () =>
   }) + '\n');
   const ledger = await Ledger.open();
   const stateFile = path.join(dir, 'workbuddy-state.json');
-  const r1 = await workbuddyAdapter.collect({ ledger, stateFile, env: { WORKBUDDY_DATA_DIR: dir } });
+  const r1 = await collectRound(workbuddyAdapter, { ledger, stateFile, env: { WORKBUDDY_DATA_DIR: dir } });
   assert.equal(r1.inserted, 1, '精确 rawUsage 入账');
   const row = ledger.events({ days: 7 })[0];
   assert.equal(row.tokens_in, 1000);
@@ -373,14 +394,14 @@ test('v1.3：WorkBuddy 会话 jsonl rawUsage 精确统计 + 幂等', async () =>
   assert.equal(row.tokens_reasoning, 50);
   assert.equal(row.session_id, 's1');
   assert.equal(row.model, 'hy4flash-free');
-  const r2 = await workbuddyAdapter.collect({ ledger, stateFile, env: { WORKBUDDY_DATA_DIR: dir } });
+  const r2 = await collectRound(workbuddyAdapter, { ledger, stateFile, env: { WORKBUDDY_DATA_DIR: dir } });
   assert.equal(r2.inserted, 0, '字节游标 + dedupeKey 幂等');
 
   // 旧版协议（version 1）游标已推进但解析失败：升级后必须自动失效并重采历史
   const raw = await fs.readFile(path.join(proj, 's1.jsonl'), 'utf8');
   const bytes = Buffer.byteLength(raw, 'utf8');
   await fs.writeFile(stateFile, JSON.stringify({ version: 1, files: { [path.join(proj, 's1.jsonl')]: bytes } }));
-  const r3 = await workbuddyAdapter.collect({ ledger, stateFile, env: { WORKBUDDY_DATA_DIR: dir } });
+  const r3 = await collectRound(workbuddyAdapter, { ledger, stateFile, env: { WORKBUDDY_DATA_DIR: dir } });
   assert.equal(r3.inserted, 0, '旧游标失效重采，但靠 dedupeKey 不重复计数');
   assert.equal(r3.emitted, 1, '历史行被重新解析出来');
   const savedState = JSON.parse(await fs.readFile(stateFile, 'utf8')) as { version: number };
@@ -405,21 +426,21 @@ test('v1.2：Claude Code 适配器（会话 jsonl usage 四字段 + 幂等复采
   }), 'utf8');
   const ledger = await Ledger.open();
   const stateFile = path.join(dir, 'claude-state.json');
-  const r1 = await claudeAdapter.collect({ ledger, stateFile, env: { CLAUDE_DATA_DIR: dir } });
+  const r1 = await collectRound(claudeAdapter, { ledger, stateFile, env: { CLAUDE_DATA_DIR: dir } });
   assert.equal(r1.inserted, 1);
   const row = ledger.events({ days: 7 })[0];
   assert.equal(row.tokens_cache_read, 400);
   assert.equal(row.tokens_cache_write, 100);
   assert.equal(row.session_id, 'cs-1');
   assert.equal(row.source, 'claude');
-  const r2 = await claudeAdapter.collect({ ledger, stateFile, env: { CLAUDE_DATA_DIR: dir } });
+  const r2 = await collectRound(claudeAdapter, { ledger, stateFile, env: { CLAUDE_DATA_DIR: dir } });
   assert.equal(r2.inserted, 0, '游标+dedupeKey 幂等');
   ledger.close();
   await fs.rm(dir, { recursive: true, force: true });
 });
 
-test('v1.2：5 款专用适配器全部注册，Codex 精确 usage 含缓存与推理', async () => {
-  assert.equal(ADAPTERS.length, 14, '14 款默认只读适配器注册（qoder 已由诊断升级为精确用量；gcswitch 汇总已移出）');
+test('v1.2：15 款专用适配器全部注册，Codex 精确 usage 含缓存与推理', async () => {
+  assert.equal(ADAPTERS.length, 15, '15 款默认只读适配器注册（qoder 国际版 + qoder-cn 国内版；gcswitch 汇总已移出）');
   assert.deepEqual(ADAPTERS.slice(0, 5).map(a => a.id), ['workbuddy', 'claude', 'codex', 'atomcode', 'qoder']);
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-codex-'));
   const sessions = path.join(dir, 'sessions');
@@ -433,7 +454,7 @@ test('v1.2：5 款专用适配器全部注册，Codex 精确 usage 含缓存与�
   });
   await fs.writeFile(jsonl, `${line}\n`, 'utf8');
   const ledger = await Ledger.open();
-  const r1 = await codexAdapter.collect({ ledger, stateFile: path.join(dir, 'codex-state.json'), env: { CODEX_DATA_DIR: dir } });
+  const r1 = await collectRound(codexAdapter, { ledger, stateFile: path.join(dir, 'codex-state.json'), env: { CODEX_DATA_DIR: dir } });
   assert.equal(r1.inserted, 1);
   const row = ledger.events({ days: 7 })[0];
   assert.equal(row.tokens_in, 1000);
@@ -442,7 +463,7 @@ test('v1.2：5 款专用适配器全部注册，Codex 精确 usage 含缓存与�
   assert.equal(row.tokens_cache_write, 100);
   assert.equal(row.tokens_reasoning, 50);
   assert.equal(row.session_id, 'cx-1');
-  const r2 = await codexAdapter.collect({ ledger, stateFile: path.join(dir, 'codex-state.json'), env: { CODEX_DATA_DIR: dir } });
+  const r2 = await collectRound(codexAdapter, { ledger, stateFile: path.join(dir, 'codex-state.json'), env: { CODEX_DATA_DIR: dir } });
   assert.equal(r2.inserted, 0, '游标+dedupeKey 幂等');
   ledger.close();
   await fs.rm(dir, { recursive: true, force: true });
@@ -459,10 +480,10 @@ test('v1.2：AtomCode 估算上下文用量差额（首轮播种不回填历史�
   await fs.writeFile(file, `${makeLine(100, 1)}\n${makeLine(150, 2)}\n`, 'utf8');
   const ledger = await Ledger.open();
   const stateFile = path.join(dir, 'atomcode-state.json');
-  const r1 = await atomcodeAdapter.collect({ ledger, stateFile, env: { ATOMCODE_DATA_DIR: dir } });
+  const r1 = await collectRound(atomcodeAdapter, { ledger, stateFile, env: { ATOMCODE_DATA_DIR: dir } });
   assert.equal(r1.inserted, 0, '首轮播种不回填历史估算');
   await fs.appendFile(file, `${makeLine(210, 3)}\n`, 'utf8');
-  const r2 = await atomcodeAdapter.collect({ ledger, stateFile, env: { ATOMCODE_DATA_DIR: dir } });
+  const r2 = await collectRound(atomcodeAdapter, { ledger, stateFile, env: { ATOMCODE_DATA_DIR: dir } });
   assert.equal(r2.inserted, 1, '估算增量 210-150=60 入账');
   const row = ledger.events({ days: 7 })[0];
   assert.equal(row.tokens_in, 60);
@@ -496,9 +517,9 @@ test('v1.3：CodeArts / 千问 / MiniMax 通用会话引擎字段映射', async 
       usage: { input: 900, output: 150, cacheRead: 300, cacheWrite: 0 } },
   }) + '\n');
   const ledger = await Ledger.open();
-  const a1 = await makeSessionAdapter(CODEARTS_SPEC).collect({ ledger, stateFile: path.join(dir, 'ca.json'), env: { HOME: dir } });
-  const a2 = await makeSessionAdapter(QWEN_SPEC).collect({ ledger, stateFile: path.join(dir, 'qw.json'), env: { HOME: dir } });
-  const a3 = await makeSessionAdapter(MINIMAX_SPEC).collect({ ledger, stateFile: path.join(dir, 'mm.json'), env: { HOME: dir } });
+  const a1 = await collectRound(makeSessionAdapter(CODEARTS_SPEC), { ledger, stateFile: path.join(dir, 'ca.json'), env: { HOME: dir } });
+  const a2 = await collectRound(makeSessionAdapter(QWEN_SPEC), { ledger, stateFile: path.join(dir, 'qw.json'), env: { HOME: dir } });
+  const a3 = await collectRound(makeSessionAdapter(MINIMAX_SPEC), { ledger, stateFile: path.join(dir, 'mm.json'), env: { HOME: dir } });
   assert.equal(a1.inserted, 1);
   assert.equal(a2.inserted, 1);
   assert.equal(a3.inserted, 1);
@@ -512,7 +533,7 @@ test('v1.3：CodeArts / 千问 / MiniMax 通用会话引擎字段映射', async 
   assert.equal(qwRow?.latency_ms, 500);
   const mmRow = rows.find(r => r.source === 'minimax');
   assert.equal(mmRow?.tokens_cache_read, 300);
-  const a1b = await makeSessionAdapter(CODEARTS_SPEC).collect({ ledger, stateFile: path.join(dir, 'ca.json'), env: { HOME: dir } });
+  const a1b = await collectRound(makeSessionAdapter(CODEARTS_SPEC), { ledger, stateFile: path.join(dir, 'ca.json'), env: { HOME: dir } });
   assert.equal(a1b.inserted, 0, '游标+dedupeKey 幂等');
   ledger.close();
   await fs.rm(dir, { recursive: true, force: true });
@@ -529,7 +550,7 @@ test('v1.3：cagent 会话汇总适配器', async () => {
   await fs.writeFile(cgFile, Buffer.from(db2.export()));
   db2.close();
   const ledger = await Ledger.open();
-  const c1 = await cagentAdapter.collect({ ledger, env: { CAGENT_DATA_DIR: dir }, file: cgFile });
+  const c1 = await collectRound(cagentAdapter, { ledger, env: { CAGENT_DATA_DIR: dir }, file: cgFile });
   assert.equal(c1.inserted, 1);
   const cgRow = ledger.events({ days: 7 }).find(r => r.source === 'cagent');
   assert.equal(cgRow?.tokens_out, 250);
@@ -631,14 +652,14 @@ test('v2.6：ZCode model_usage 精确统计与幂等', async () => {
   await fs.writeFile(path.join(dir, '.zcode', 'cli', 'db', 'db.sqlite'), Buffer.from(db.export()));
   db.close();
   const ledger = await Ledger.open();
-  const r1 = await zcodeAdapter.collect({ ledger, env: { HOME: dir } });
+  const r1 = await collectRound(zcodeAdapter, { ledger, env: { HOME: dir } });
   assert.equal(r1.inserted, 1);
   const row = ledger.events({ days: 7 }).find(e => e.source === 'zcode');
   assert.equal(row?.tokens_in, 33501);
   assert.equal(row?.tokens_out, 561);
   assert.equal(row?.tokens_cache_read, 22080);
   assert.equal(row?.model, 'GLM-5.3');
-  const r2 = await zcodeAdapter.collect({ ledger, env: { HOME: dir } });
+  const r2 = await collectRound(zcodeAdapter, { ledger, env: { HOME: dir } });
   assert.equal(r2.inserted, 0, 'dedupeKey 幂等');
   ledger.close();
   await fs.rm(dir, { recursive: true, force: true });
@@ -695,7 +716,7 @@ test('v2.2：统一游标 state 守卫与保守推进（防全适配器游标污
   await fs.writeFile(path.join(dir, 'codearts-state.json'),
     JSON.stringify({ version: 1, files: { [jsonl]: Buffer.byteLength(raw) } }));
   const ledger = await Ledger.open();
-  const r = await makeSessionAdapter(CODEARTS_SPEC).collect({ ledger, stateFile: path.join(dir, 'codearts-state.json'), env: { HOME: dir } });
+  const r = await collectRound(makeSessionAdapter(CODEARTS_SPEC), { ledger, stateFile: path.join(dir, 'codearts-state.json'), env: { HOME: dir } });
   assert.equal(r.inserted, 1, '旧游标失效后历史行被重采');
   ledger.close();
   await fs.rm(dir, { recursive: true, force: true });
@@ -721,13 +742,13 @@ test('v2.3：Marvis llm_token_usage 与灵码 Lingma 精确 token_info 适配器
   lingmaDb.close();
 
   const ledger = await Ledger.open();
-  const m = await marvisAdapter.collect({ ledger, env: { HOME: dir } });
+  const m = await collectRound(marvisAdapter, { ledger, env: { HOME: dir } });
   assert.equal(m.inserted, 1, 'llm_token_usage 精确入账');
   const mRow = ledger.events({ days: 7 }).find(e => e.source === 'marvis');
   assert.equal(mRow?.tokens_in, 300);
   assert.equal(mRow?.tokens_out, 50);
   assert.equal(mRow?.tokens_cache_read, 200);
-  const l = await lingmaAdapter.collect({ ledger, env: { HOME: dir } });
+  const l = await collectRound(lingmaAdapter, { ledger, env: { HOME: dir } });
   assert.equal(l.inserted, 1);
   const lRow = ledger.events({ days: 7 }).find(e => e.source === 'lingma');
   assert.equal(lRow?.tokens_in, 1000);
@@ -751,13 +772,13 @@ test('v2.7：Qoder chat_message.token_info 精确用量与幂等', async () => {
   await fs.writeFile(path.join(dir, '.qoder', 'shared_client', 'cache', 'db', 'local.db'), Buffer.from(db.export()));
   db.close();
   const ledger = await Ledger.open();
-  const r1 = await qoderUsageAdapter.collect({ ledger, env: { HOME: dir } });
+  const r1 = await collectRound(qoderUsageAdapter, { ledger, env: { HOME: dir } });
   assert.equal(r1.inserted, 1);
   const row = ledger.events({ days: 7 }).find(e => e.source === 'qoder');
   assert.equal(row?.tokens_in, 11670);
   assert.equal(row?.tokens_out, 115);
   assert.equal(row?.tokens_cache_read, 11008);
-  assert.equal((await qoderUsageAdapter.collect({ ledger, env: { HOME: dir } })).inserted, 0, '幂等');
+  assert.equal((await collectRound(qoderUsageAdapter, { ledger, env: { HOME: dir } })).inserted, 0, '幂等');
   ledger.close();
   await fs.rm(dir, { recursive: true, force: true });
 });
@@ -786,7 +807,7 @@ test('v2.8：跨机器路径解析支持 MOLENS_HOME / MOLENS_APPDATA 覆盖', a
   const env = { MOLENS_HOME: dir };
   assert.equal(await zcodeAdapter.locate(env), path.join(dir, '.zcode', 'cli', 'db', 'db.sqlite'));
   const ledger = await Ledger.open();
-  const r = await zcodeAdapter.collect({ ledger, env });
+  const r = await collectRound(zcodeAdapter, { ledger, env });
   assert.equal(r.inserted, 1, '换机覆盖 HOME 后正常采集');
   ledger.close();
   await fs.rm(dir, { recursive: true, force: true });
