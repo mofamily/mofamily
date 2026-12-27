@@ -6,8 +6,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { CallEvent } from '@mofamily/kernel';
-import type { SourceAdapter, AdapterResult } from './types.ts';
-import { readCursorState, writeCursorState, safeAdvanceOffset } from './state.ts';
+import type { SourceAdapter, AdapterReadResult } from './types.ts';
+import { readCursorState, safeAdvanceOffset } from './state.ts';
+import { fingerprintOfFiles } from './fingerprint.ts';
 
 import { homeOf } from '../env-paths.ts';
 export function locateWorkBuddyProjects(env: NodeJS.ProcessEnv = process.env, home: string = homeOf(env)): string {
@@ -76,10 +77,17 @@ export const workbuddyAdapter: SourceAdapter = {
     const dir = locateWorkBuddyProjects(env);
     return (await fs.stat(dir).catch(() => null))?.isDirectory() ? dir : null;
   },
-  async collect({ ledger, stateFile, env = process.env }): Promise<AdapterResult> {
+  /** 源指纹：会话文件集合的 mtime+size 哈希（文件没变就没有新数据）。 */
+  async fingerprint({ env = process.env }): Promise<string | null> {
+    return fingerprintOfFiles(await listFiles(locateWorkBuddyProjects(env)));
+  },
+  async read({ stateFile, env = process.env }): Promise<AdapterReadResult> {
     const files = await listFiles(locateWorkBuddyProjects(env));
-    if (!files.length) return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: 0 };
+    if (!files.length) return { ok: true, emitted: 0, rows: 0, events: [], state: null };
     const state = await readCursorState(stateFile);
+    // 源路径变更检测：游标里的老文件一个都没出现在当前扫描结果里 ⇒ 换了机器/改了家目录/搬了盘符
+    const knownFiles = Object.keys(state.files).length;
+    const pathsChanged = knownFiles > 0 && files.every(file => !(file in state.files));
     const events: CallEvent[] = [];
     for (const file of files) {
       const bytes = await fs.readFile(file).catch(() => null);
@@ -100,8 +108,7 @@ export const workbuddyAdapter: SourceAdapter = {
       }
       state.files[file] = safeAdvanceOffset(offset, lastNewline, suspicious, emittedFromFile);
     }
-    const written = await ledger.insertEvents(events);
-    await writeCursorState(stateFile, state);
-    return { ok: true, emitted: events.length, inserted: written.inserted, duplicates: written.duplicates, rows: files.length };
+    // 第一段只读：事件与游标快照交主进程，入账成功后才落盘
+    return { ok: true, emitted: events.length, rows: files.length, events, state, pathsChanged };
   },
 };

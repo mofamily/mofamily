@@ -5,7 +5,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import initSqlJs from 'sql.js';
 import type { CallEvent } from '@mofamily/kernel';
-import type { SourceAdapter, AdapterResult } from './types.ts';
+import type { SourceAdapter, AdapterReadResult } from './types.ts';
+import { fingerprintOfFiles } from './fingerprint.ts';
 import { homeOf } from '../env-paths.ts';
 
 function locateCagentDb(env: NodeJS.ProcessEnv = process.env, home: string = homeOf(env)): string {
@@ -19,17 +20,21 @@ export const cagentAdapter: SourceAdapter = {
     const file = locateCagentDb(env);
     return (await fs.stat(file).catch(() => null))?.isFile() ? file : null;
   },
-  async collect({ ledger, env = process.env, file }): Promise<AdapterResult> {
+  /** 源指纹：就是这个 db 文件的 (mtime,size)——文件没变就没有新数据；拿不到路径就不给指纹（不跳过）。 */
+  async fingerprint({ file }): Promise<string | null> {
+    return file ? fingerprintOfFiles([file]) : null;
+  },
+  async read({ env = process.env, file }): Promise<AdapterReadResult> {
     const dbFile = file ?? locateCagentDb(env);
     const bytes = await fs.readFile(dbFile).catch(() => null);
-    if (!bytes) return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: 0 };
+    if (!bytes) return { ok: true, emitted: 0, rows: 0, events: [], state: null };
     const SQL = await initSqlJs();
     const db = new SQL.Database(bytes);
     const events: CallEvent[] = [];
     let rows = 0;
     try {
       const tables = db.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='sessions'");
-      if (!tables.length) return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: 0 };
+      if (!tables.length) return { ok: true, emitted: 0, rows: 0, events: [], state: null };
       const res = db.exec('SELECT id, created_at, input_tokens, output_tokens, cost FROM sessions');
       for (const values of res[0]?.values ?? []) {
         rows++;
@@ -43,13 +48,13 @@ export const cagentAdapter: SourceAdapter = {
           sessionId: String(values[0] ?? ''),
           costAmount: Number(values[4]) || null, costBasis: 'reported',
           dedupeKey: `cagent:${String(values[0])}:${input}:${output}`,
+          stableKey: `cagent:${String(values[0])}`,
           rawPayload: JSON.stringify({ sessionId: String(values[0]), note: '会话级汇总，非逐次请求计量' }),
           schema_version: 1,
         });
       }
     } finally { db.close(); }
-    const written = await ledger.insertEvents(events);
-    return { ok: true, emitted: events.length, inserted: written.inserted, duplicates: written.duplicates, rows };
+    return { ok: true, emitted: events.length, rows, events, state: null };
   },
 };
 
@@ -71,17 +76,21 @@ export const zcodeAdapter: SourceAdapter = {
     const file = path.join(home, '.zcode', 'cli', 'db', 'db.sqlite');
     return (await fs.stat(file).catch(() => null))?.isFile() ? file : null;
   },
-  async collect({ ledger, env = process.env, file }): Promise<AdapterResult> {
+  /** 源指纹：就是这个 db 文件的 (mtime,size)——文件没变就没有新数据；拿不到路径就不给指纹（不跳过）。 */
+  async fingerprint({ file }): Promise<string | null> {
+    return file ? fingerprintOfFiles([file]) : null;
+  },
+  async read({ env = process.env, file }): Promise<AdapterReadResult> {
     const dbFile = file ?? path.join(homeOf(env), '.zcode', 'cli', 'db', 'db.sqlite');
     const bytes = await fs.readFile(dbFile).catch(() => null);
-    if (!bytes) return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: 0 };
+    if (!bytes) return { ok: true, emitted: 0, rows: 0, events: [], state: null };
     const SQL = await initSqlJs();
     const db = new SQL.Database(bytes);
     const events: CallEvent[] = [];
     let rows = 0;
     try {
       const tables = db.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='model_usage'");
-      if (!tables.length) return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: 0 };
+      if (!tables.length) return { ok: true, emitted: 0, rows: 0, events: [], state: null };
       const res = db.exec('SELECT id, session_id, model_id, status, started_at, first_token_at, completed_at, input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, cache_creation_input_tokens, raw_usage_json FROM model_usage');
       for (const v of res[0]?.values ?? []) {
         rows++;
@@ -98,13 +107,13 @@ export const zcodeAdapter: SourceAdapter = {
           latencyMs: null, ok: String(v[3] ?? '') === 'completed', time, category: null,
           sessionId: String(v[1] ?? ''),
           dedupeKey: `zcode:${String(v[0] ?? '')}`,
+          stableKey: `zcode:${String(v[0] ?? '')}`,
           rawPayload: typeof v[12] === 'string' ? v[12] : null,
           schema_version: 1,
         });
       }
     } finally { db.close(); }
-    const written = await ledger.insertEvents(events);
-    return { ok: true, emitted: events.length, inserted: written.inserted, duplicates: written.duplicates, rows };
+    return { ok: true, emitted: events.length, rows, events, state: null };
   },
 };
 
@@ -116,17 +125,21 @@ export const marvisAdapter: SourceAdapter = {
     const file = path.join(home, '.marvis', 'database', 'data.db');
     return (await fs.stat(file).catch(() => null))?.isFile() ? file : null;
   },
-  async collect({ ledger, env = process.env, file }): Promise<AdapterResult> {
+  /** 源指纹：就是这个 db 文件的 (mtime,size)——文件没变就没有新数据；拿不到路径就不给指纹（不跳过）。 */
+  async fingerprint({ file }): Promise<string | null> {
+    return file ? fingerprintOfFiles([file]) : null;
+  },
+  async read({ env = process.env, file }): Promise<AdapterReadResult> {
     const dbFile = file ?? path.join(homeOf(env), '.marvis', 'database', 'data.db');
     const bytes = await fs.readFile(dbFile).catch(() => null);
-    if (!bytes) return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: 0 };
+    if (!bytes) return { ok: true, emitted: 0, rows: 0, events: [], state: null };
     const SQL = await initSqlJs();
     const db = new SQL.Database(bytes);
     const events: CallEvent[] = [];
     let rows = 0;
     try {
       const tables = db.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='llm_token_usage'");
-      if (!tables.length) return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: 0 };
+      if (!tables.length) return { ok: true, emitted: 0, rows: 0, events: [], state: null };
       const res = db.exec('SELECT id, usage_date, conversation_id, response_id, model_id, input_tokens, output_tokens, thinking_tokens, cached_tokens, total_tokens, created_at, metadata FROM llm_token_usage');
       for (const v of res[0]?.values ?? []) {
         rows++;
@@ -147,14 +160,14 @@ export const marvisAdapter: SourceAdapter = {
           latencyMs: null, ok: true, time, category: null,
           sessionId: String(v[2] ?? ''),
           dedupeKey: `marvis:${String(v[0] ?? '')}`,
+          stableKey: `marvis:${String(v[0] ?? '')}`,
           rawPayload: JSON.stringify({ usageDate: String(v[1] ?? ''), responseId: String(v[3] ?? ''),
             totalTokens: Number(v[9]) || 0 }),
           schema_version: 1,
         });
       }
     } finally { db.close(); }
-    const written = await ledger.insertEvents(events);
-    return { ok: true, emitted: events.length, inserted: written.inserted, duplicates: written.duplicates, rows };
+    return { ok: true, emitted: events.length, rows, events, state: null };
   },
 };
 
@@ -166,17 +179,21 @@ export const qoderUsageAdapter: SourceAdapter = {
     const file = path.join(home, '.qoder', 'shared_client', 'cache', 'db', 'local.db');
     return (await fs.stat(file).catch(() => null))?.isFile() ? file : null;
   },
-  async collect({ ledger, env = process.env, file }): Promise<AdapterResult> {
+  /** 源指纹：就是这个 db 文件的 (mtime,size)——文件没变就没有新数据；拿不到路径就不给指纹（不跳过）。 */
+  async fingerprint({ file }): Promise<string | null> {
+    return file ? fingerprintOfFiles([file]) : null;
+  },
+  async read({ env = process.env, file }): Promise<AdapterReadResult> {
     const dbFile = file ?? path.join(homeOf(env), '.qoder', 'shared_client', 'cache', 'db', 'local.db');
     const bytes = await fs.readFile(dbFile).catch(() => null);
-    if (!bytes) return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: 0 };
+    if (!bytes) return { ok: true, emitted: 0, rows: 0, events: [], state: null };
     const SQL = await initSqlJs();
     const db = new SQL.Database(bytes);
     const events: CallEvent[] = [];
     let rows = 0;
     try {
       const tables = db.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='chat_message'");
-      if (!tables.length) return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: 0 };
+      if (!tables.length) return { ok: true, emitted: 0, rows: 0, events: [], state: null };
       const res = db.exec('SELECT id, session_id, token_info, model_info, gmt_create FROM chat_message WHERE token_info != ""');
       for (const v of res[0]?.values ?? []) {
         rows++;
@@ -195,13 +212,13 @@ export const qoderUsageAdapter: SourceAdapter = {
           latencyMs: null, ok: true, time, category: null,
           sessionId: String(v[1] ?? ''),
           dedupeKey: `qoder:${String(v[0] ?? '')}`,
+          stableKey: `qoder:${String(v[0] ?? '')}`,
           rawPayload: JSON.stringify({ id: String(v[0] ?? ''), sessionId: String(v[1] ?? ''), tokenInfo: info }),
           schema_version: 1,
         });
       }
     } finally { db.close(); }
-    const written = await ledger.insertEvents(events);
-    return { ok: true, emitted: events.length, inserted: written.inserted, duplicates: written.duplicates, rows };
+    return { ok: true, emitted: events.length, rows, events, state: null };
   },
 };
 
@@ -213,17 +230,21 @@ export const lingmaAdapter: SourceAdapter = {
     const file = path.join(home, '.lingma', 'cache', 'db', 'local.db');
     return (await fs.stat(file).catch(() => null))?.isFile() ? file : null;
   },
-  async collect({ ledger, env = process.env, file }): Promise<AdapterResult> {
+  /** 源指纹：就是这个 db 文件的 (mtime,size)——文件没变就没有新数据；拿不到路径就不给指纹（不跳过）。 */
+  async fingerprint({ file }): Promise<string | null> {
+    return file ? fingerprintOfFiles([file]) : null;
+  },
+  async read({ env = process.env, file }): Promise<AdapterReadResult> {
     const dbFile = file ?? path.join(homeOf(env), '.lingma', 'cache', 'db', 'local.db');
     const bytes = await fs.readFile(dbFile).catch(() => null);
-    if (!bytes) return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: 0 };
+    if (!bytes) return { ok: true, emitted: 0, rows: 0, events: [], state: null };
     const SQL = await initSqlJs();
     const db = new SQL.Database(bytes);
     const events: CallEvent[] = [];
     let rows = 0;
     try {
       const tables = db.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='chat_message'");
-      if (!tables.length) return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: 0 };
+      if (!tables.length) return { ok: true, emitted: 0, rows: 0, events: [], state: null };
       const res = db.exec('SELECT id, session_id, token_info, model_info, gmt_create FROM chat_message WHERE token_info != ""');
       for (const v of res[0]?.values ?? []) {
         rows++;
@@ -242,12 +263,12 @@ export const lingmaAdapter: SourceAdapter = {
           latencyMs: null, ok: true, time, category: null,
           sessionId: String(v[1] ?? ''),
           dedupeKey: `lingma:${String(v[0] ?? '')}`,
+          stableKey: `lingma:${String(v[0] ?? '')}`,
           rawPayload: JSON.stringify({ id: String(v[0] ?? ''), sessionId: String(v[1] ?? ''), tokenInfo: info }),
           schema_version: 1,
         });
       }
     } finally { db.close(); }
-    const written = await ledger.insertEvents(events);
-    return { ok: true, emitted: events.length, inserted: written.inserted, duplicates: written.duplicates, rows };
+    return { ok: true, emitted: events.length, rows, events, state: null };
   },
 };

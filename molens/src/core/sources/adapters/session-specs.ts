@@ -4,8 +4,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { CallEvent } from '@mofamily/kernel';
-import type { SourceAdapter, AdapterResult } from './types.ts';
-import { readCursorState, writeCursorState, safeAdvanceOffset } from './state.ts';
+import type { SourceAdapter, AdapterReadResult } from './types.ts';
+import { readCursorState, safeAdvanceOffset } from './state.ts';
+import { fingerprintOfFiles } from './fingerprint.ts';
 
 export interface SessionSpec {
   id: string;
@@ -92,13 +93,23 @@ export function makeSessionAdapter(spec: SessionSpec): SourceAdapter {
       }
       return null;
     },
-    async collect({ ledger, stateFile, env = process.env }): Promise<AdapterResult> {
+    /** 源指纹：匹配到的文件集合（mtime+size 哈希）；算不出来就 null（不跳过）。 */
+    async fingerprint({ env = process.env }): Promise<string | null> {
+      const files: string[] = [];
+      for (const root of spec.roots(env)) await listFiles(root, spec.match, files);
+      return fingerprintOfFiles(files);
+    },
+    async read({ stateFile, env = process.env }): Promise<AdapterReadResult> {
       const files: string[] = [];
       for (const root of spec.roots(env)) {
         await listFiles(root, spec.match, files);
       }
-      if (!files.length) return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: 0 };
+      if (!files.length) return { ok: true, emitted: 0, rows: 0, events: [], state: null };
       const state = await readCursorState(stateFile);
+      // 源路径变更检测：游标里的老文件一个都没出现在当前扫描结果里 ⇒ 换了机器/改了家目录/搬了盘符
+      const knownFiles = Object.keys(state.files).length;
+      const hits = knownFiles > 0 ? files.filter(file => file in state.files).length : 0;
+      const pathsChanged = knownFiles > 0 && hits === 0;
       const events: CallEvent[] = [];
       for (const file of files) {
         const bytes = await fs.readFile(file).catch(() => null);
@@ -123,9 +134,8 @@ export function makeSessionAdapter(spec: SessionSpec): SourceAdapter {
         }
         state.files[file] = safeAdvanceOffset(offset, lastNewline, suspicious, emittedFromFile);
       }
-      const written = await ledger.insertEvents(events);
-      await writeCursorState(stateFile, state);
-      return { ok: true, emitted: events.length, inserted: written.inserted, duplicates: written.duplicates, rows: files.length };
+      // 第一段只读：游标快照交主进程，入账成功后才落盘
+      return { ok: true, emitted: events.length, rows: files.length, events, state, pathsChanged };
     },
   };
 }
@@ -230,6 +240,16 @@ export const LINGXI_SPEC: SessionSpec = {
   ],
   match: f => f.endsWith('rollout.jsonl') || (f.endsWith('.jsonl') && f.includes('sessions')),
   extract(row) {
+    // ⚠️ 事件类型过滤（2026-12-27 修正，详见 docs/molens/dev/多软件Token统计口径差异-补充取证与方案修正）：
+    // WPS 灵犀的会话 trace 里 **5 类事件都带 usage**——
+    //   llm.response  = 真实的一次模型调用       ✅ 该计
+    //   llm.request   = 同一调用的请求侧 usage    ❌ 会与 response 重复
+    //   turn.end      = 整轮汇总（= 该轮所有 response 之和）❌ 重复（当天整整多算一倍）
+    //   component.end = 子 agent 汇总             ❌ 重复
+    //   tool.response = 工具返回里透传的 usage    ❌ 重复
+    // 旧口径用 findDict(row,'usage') 不看事件类型 ⇒ 汇总行被当成独立调用计入。
+    const event = typeof row.event === 'string' ? row.event : null;
+    if (event !== null && event !== 'llm.response') return null;
     const data = row.data && typeof row.data === 'object' && !Array.isArray(row.data)
       ? row.data as Record<string, unknown> : null;
     const u = findDict(row, k => k === 'usage') ?? (data ? findDict(data, k => k === 'usage') : null);

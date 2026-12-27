@@ -16,6 +16,8 @@ export interface CustomIngestResult {
   duplicates: number;
   badLines: number;
   errors: Array<{ id: string; error: string }>;
+  /** 每个自定义来源这一轮各入了多少条（设置页逐源显示「已采集 +N」用）。 */
+  perSource: Array<{ id: string; inserted: number; error?: string }>;
 }
 
 function cursorFileOf(dataDir: string): string {
@@ -49,7 +51,7 @@ export async function ingestCustomSources(opts: {
   ledger: Ledger;
   configs: CustomSourceConfig[];
 }): Promise<CustomIngestResult> {
-  const result: CustomIngestResult = { sources: 0, inserted: 0, duplicates: 0, badLines: 0, errors: [] };
+  const result: CustomIngestResult = { sources: 0, inserted: 0, duplicates: 0, badLines: 0, errors: [], perSource: [] };
   const enabled = opts.configs.filter(c => c.enabled && c.path && c.format);
   if (!enabled.length) return result;
   const cursor = await readCursor(opts.dataDir);
@@ -57,6 +59,7 @@ export async function ingestCustomSources(opts: {
 
   for (const config of enabled) {
     result.sources++;
+    let insertedHere = 0;
     try {
       const bytes = await fs.readFile(config.path);
       if (config.format === 'jsonl') {
@@ -87,6 +90,7 @@ export async function ingestCustomSources(opts: {
         }
         const written = await opts.ledger.insertEvents(events);
         result.inserted += written.inserted;
+        insertedHere += written.inserted;
         result.duplicates += written.duplicates;
         cursor.files[key] = safeAdvanceOffset(offset, lastNewline, suspicious, events.length);
       } else if (config.format === 'json') {
@@ -107,11 +111,13 @@ export async function ingestCustomSources(opts: {
         }
         const written = await opts.ledger.insertEvents(events);
         result.inserted += written.inserted;
+        insertedHere += written.inserted;
         result.duplicates += written.duplicates;
       }
     } catch (error) {
       result.errors.push({ id: config.id, error: (error as Error).message });
     }
+    result.perSource.push({ id: config.id, inserted: insertedHere });
   }
 
   for (const key of Object.keys(cursor.files)) if (!present.has(key)) delete cursor.files[key];

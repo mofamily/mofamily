@@ -22,19 +22,23 @@ import { atomicWrite } from '@mofamily/kernel';
 import type { CallEvent } from '@mofamily/kernel';
 import type { Ledger } from '../ledger.ts';
 
-/** 墨坊数据目录解析（与墨坊 core/config/data-dir.ts 同一规则：新目录真持数据才优先，否则旧目录存在即回退，全新装用新）。 */
+/** 墨坊数据目录解析（与墨坊 core/config/data-dir.ts 同一规则：现名 `~/.moforge` 优先，再回退历史目录）。
+ *  2026-12-27 修正：墨坊 2026-09 改名为 MoForge、数据目录改为 `~/.moforge`；这里原来只认
+ *  `~/.mofang` 与 `~/.ai-coding-tool`，**漏了现名目录** ⇒ 墨坊的用量一直找不到源、没进过账本。 */
 export function locateMofangDataDir(env: NodeJS.ProcessEnv = process.env, home: string = os.homedir()): string {
-  if (env.MOFANG_DATA_DIR) return env.MOFANG_DATA_DIR; // 测试/排障覆盖
-  const next = path.join(home, '.mofang');
-  const legacy = path.join(home, '.ai-coding-tool');
+  const override = (env.MOFORGE_DATA_DIR ?? env.MOFANG_DATA_DIR)?.trim();
+  if (override) return override; // 测试/排障覆盖
+  const current = path.join(home, '.moforge');   // 现名（MoForge）
+  const legacy = path.join(home, '.mofang');      // 上一代
+  const oldest = path.join(home, '.ai-coding-tool'); // 更早一代
   const holdsData = (dir: string): boolean =>
     existsSync(path.join(dir, 'config.json')) || existsSync(path.join(dir, 'sessions.db'));
   try {
-    if (holdsData(next)) return next;
+    if (holdsData(current)) return current;
     if (holdsData(legacy)) return legacy;
-    if (statSync(legacy).isDirectory()) return legacy; // 旧目录存在但空——仍回退（与墨坊同款规则）
-  } catch { /* 不存在/权限异常 → 新目录兜底 */ }
-  return next;
+    if (existsSync(oldest)) return oldest; // 旧目录存在但空——仍回退（与墨坊同款规则）
+  } catch { /* 不存在/权限异常 → 现名目录兜底 */ }
+  return current;
 }
 
 export function mofangStateFileOf(dataDir: string): string {
@@ -54,6 +58,9 @@ interface MofangState {
   version: number;
   /** `sessionId::model` → 上次看到的累计值。 */
   rows: Record<string, { p: number; c: number; t: number; u: string }>;
+  /** 基线是从哪个**墨坊数据目录**播种的：换了目录（改名/搬家）⇒ 旧基线不可比 ⇒ 重新播种，
+   *  不把跨目录的累计差额补成一次「调用」（那会是假数据）。 */
+  dir?: string;
 }
 
 /** 读墨坊 usage_stats 全表（sql.js 字节快照——见文件头 WAL 滞后说明）。 */
@@ -109,11 +116,16 @@ export async function ingestMofang(opts: { dataDir: string; ledger: Ledger; dbFi
   if (!rows.length) return { ok: true, emitted: 0, inserted: 0, rows: 0 };
 
   const stateFile = mofangStateFileOf(opts.dataDir);
+  const sourceDir = path.dirname(dbFile);
   let state: MofangState = { version: 1, rows: {} };
   try {
     const raw = await fs.readFile(stateFile, 'utf8');
     const parsed = JSON.parse(raw) as MofangState;
-    if (parsed && typeof parsed === 'object' && parsed.rows && typeof parsed.rows === 'object') state = parsed;
+    if (parsed && typeof parsed === 'object' && parsed.rows && typeof parsed.rows === 'object') {
+      // 基线目录与当前墨坊数据目录不一致 ⇒ 旧基线不可比 ⇒ 丢弃并重新播种（不补跨目录差额）。
+      const sameDir = !!parsed.dir && path.resolve(parsed.dir) === path.resolve(sourceDir);
+      state = sameDir ? parsed : { version: 1, rows: {} };
+    }
   } catch { /* 无 state → 播种基线 */ }
 
   const events: CallEvent[] = [];
@@ -148,6 +160,6 @@ export async function ingestMofang(opts: { dataDir: string; ledger: Ledger; dbFi
   }
 
   const written = await opts.ledger.insertEvents(events);
-  await atomicWrite(stateFile, JSON.stringify({ version: 1, rows: nextState }, null, 2));
+  await atomicWrite(stateFile, JSON.stringify({ version: 1, rows: nextState, dir: sourceDir }, null, 2));
   return { ok: true, emitted: events.length, inserted: written.inserted, rows: rows.length };
 }

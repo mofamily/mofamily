@@ -51,15 +51,21 @@ async function fixture(): Promise<{ dir: string; ledger: Ledger; dbFile: string;
   };
 }
 
-test('墨坊目录解析：环境变量覆盖优先，其次新目录持数据，再次旧目录回退', async () => {
+test('墨坊目录解析：环境变量覆盖优先，其次现名目录持数据，再次历史目录回退', async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-home-'));
-  assert.equal(locateMofangDataDir({}, home), path.join(home, '.mofang'), '全新安装 → 新目录');
+  // 2026-12-27：墨坊已改名为 MoForge，现名数据目录是 `~/.moforge`（与墨坊 core/config/data-dir.ts 同规则）。
+  // 这里原来只认 `~/.mofang` / `~/.ai-coding-tool`，漏了现名目录 ⇒ 本机墨坊的用量找不到源。
+  assert.equal(locateMofangDataDir({}, home), path.join(home, '.moforge'), '全新安装 → 现名目录');
   await fs.mkdir(path.join(home, '.ai-coding-tool'), { recursive: true });
-  assert.equal(locateMofangDataDir({}, home), path.join(home, '.ai-coding-tool'), '旧目录存在（空壳新目录）→ 回退旧');
+  assert.equal(locateMofangDataDir({}, home), path.join(home, '.ai-coding-tool'), '历史目录存在（空壳现名目录）→ 回退历史');
   await fs.mkdir(path.join(home, '.mofang'), { recursive: true });
   await fs.writeFile(path.join(home, '.mofang', 'sessions.db'), 'x');
-  assert.equal(locateMofangDataDir({}, home), path.join(home, '.mofang'), '新目录真持数据 → 优先');
+  assert.equal(locateMofangDataDir({}, home), path.join(home, '.mofang'), '上一代目录真持数据 → 优先于更早代');
+  await fs.mkdir(path.join(home, '.moforge'), { recursive: true });
+  await fs.writeFile(path.join(home, '.moforge', 'sessions.db'), 'x');
+  assert.equal(locateMofangDataDir({}, home), path.join(home, '.moforge'), '现名目录真持数据 → 最优先');
   assert.equal(locateMofangDataDir({ MOFANG_DATA_DIR: 'G:\\fake' }, home), 'G:\\fake');
+  assert.equal(locateMofangDataDir({ MOFORGE_DATA_DIR: 'G:\\new' }, home), 'G:\\new', '墨坊自己的环境变量名也认');
   await fs.rm(home, { recursive: true, force: true });
 });
 

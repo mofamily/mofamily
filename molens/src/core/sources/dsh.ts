@@ -159,16 +159,20 @@ export async function ingestDsh(opts: { dataDir: string; ledger: Ledger; ledgerF
   const nextState: DshState['rows'] = { ...state.rows };
   for (const row of rows) {
     const key = `${row.date}::${row.provider}::${row.model}`;
-    const totalIn = row.inputTokens + row.cacheReadTokens + row.cacheWriteTokens;
+    // Bug-2/D-1 修复：totalIn 不含缓存——缓存走独立字段（tokensCacheRead/Write），
+    // 定价时 computeByRule 再从 tokensIn 减去缓存（billableInput = input - cacheRead - cacheWrite）。
+    // 若 totalIn 含缓存，缓存会被扣两次（一次并入、一次定价减），导致成本偏低。
+    const totalIn = row.inputTokens;
     const totalOut = row.outputTokens + row.reasoningTokens;
     nextState[key] = { i: totalIn, o: totalOut, c: row.calls, cost: row.cost };
     const prev = state.rows[key];
     if (prev) {
       const dIn = totalIn - prev.i;
       const dOut = totalOut - prev.o;
-      const dCost = row.cost - (prev.cost ?? 0);
       if (dIn <= 0 && dOut <= 0) continue; // 无变化（纯成本刷新/重复读）不造假事件
       if (dIn < 0 || dOut < 0) continue; // F1 修复：负差额（修订历史下调）不造事件，只推进快照
+      const dCost = row.cost - (prev.cost ?? 0);
+      if (dCost < 0) continue; // Bug-1 修复：cost 负差额（上游修订下调）不造事件——有 token 无 cost 的事件会污染成本统计
       const deltaCost = dCost > 0 ? dCost : undefined;
       events.push(dshRowToEvent(row, dIn, dOut, `${prev.i}->${totalIn}/${prev.o}->${totalOut}/cost:${prev.cost ?? 0}->${row.cost}`, deltaCost)); // 当日增量差额
     } else {

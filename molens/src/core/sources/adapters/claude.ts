@@ -5,9 +5,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { CallEvent } from '@mofamily/kernel';
-import type { SourceAdapter, AdapterResult } from './types.ts';
+import type { SourceAdapter, AdapterReadResult } from './types.ts';
 import { homeOf, appDataOf } from '../env-paths.ts';
-import { readCursorState, writeCursorState, safeAdvanceOffset } from './state.ts';
+import { readCursorState, safeAdvanceOffset } from './state.ts';
+import { fingerprintOfFiles } from './fingerprint.ts';
 
 export function locateClaudeProjects(env: NodeJS.ProcessEnv = process.env, home: string = homeOf(env)): string {
   return env.CLAUDE_DATA_DIR ? path.join(env.CLAUDE_DATA_DIR, 'projects') : path.join(home, '.claude', 'projects');
@@ -75,11 +76,19 @@ export const claudeAdapter: SourceAdapter = {
     const dir = locateClaudeProjects(env);
     return (await fs.stat(dir).catch(() => null))?.isDirectory() ? dir : null;
   },
-  async collect({ ledger, stateFile, env = process.env }): Promise<AdapterResult> {
+  /** 源指纹：会话文件集合的 mtime+size 哈希。 */
+  async fingerprint({ env = process.env }): Promise<string | null> {
+    const sessions = await listSessionFiles(locateClaudeProjects(env));
+    return fingerprintOfFiles(sessions.map(item => item.file));
+  },
+  async read({ stateFile, env = process.env }): Promise<AdapterReadResult> {
     const projectsDir = locateClaudeProjects(env);
     const sessions = await listSessionFiles(projectsDir);
-    if (!sessions.length) return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: 0 };
+    if (!sessions.length) return { ok: true, emitted: 0, rows: 0, events: [], state: null };
     const state = await readCursorState(stateFile);
+    // 源路径变更检测：游标里的老文件一个都没出现在当前扫描结果里 ⇒ 换了机器/改了家目录/搬了盘符
+    const knownFiles = Object.keys(state.files).length;
+    const pathsChanged = knownFiles > 0 && sessions.every(({ file }) => !(file in state.files));
     const events: CallEvent[] = [];
     let badLines = 0;
     for (const { file, sessionId } of sessions) {
@@ -101,8 +110,7 @@ export const claudeAdapter: SourceAdapter = {
       }
       state.files[file] = safeAdvanceOffset(offset, lastNewline, suspicious, emittedFromFile);
     }
-    const written = await ledger.insertEvents(events);
-    await writeCursorState(stateFile, state);
-    return { ok: true, emitted: events.length, inserted: written.inserted, duplicates: written.duplicates, rows: sessions.length + badLines };
+    // 第一段只读：事件与游标快照交主进程，入账成功后才落盘
+    return { ok: true, emitted: events.length, rows: sessions.length + badLines, events, state, pathsChanged };
   },
 };

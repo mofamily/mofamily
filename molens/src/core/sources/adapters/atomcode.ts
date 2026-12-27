@@ -6,9 +6,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { CallEvent } from '@mofamily/kernel';
-import type { SourceAdapter, AdapterResult } from './types.ts';
+import type { SourceAdapter, AdapterReadResult } from './types.ts';
 import { homeOf, appDataOf } from '../env-paths.ts';
-import { readCursorState, writeCursorState } from './state.ts';
+import { readCursorState } from './state.ts';
+import { fingerprintOfFiles } from './fingerprint.ts';
 
 export function locateAtomCodeDatalog(env: NodeJS.ProcessEnv = process.env, home: string = homeOf(env)): string {
   return env.ATOMCODE_DATA_DIR ? path.join(env.ATOMCODE_DATA_DIR, 'datalog') : path.join(home, '.atomcode', 'datalog');
@@ -69,10 +70,17 @@ export const atomcodeAdapter: SourceAdapter = {
     const dir = locateAtomCodeDatalog(env);
     return (await fs.stat(dir).catch(() => null))?.isDirectory() ? dir : null;
   },
-  async collect({ ledger, stateFile, env = process.env }): Promise<AdapterResult> {
+  /** 源指纹：bill-* 目录下的会话文件集合哈希。 */
+  async fingerprint({ env = process.env }): Promise<string | null> {
+    return fingerprintOfFiles(await listBillFiles(locateAtomCodeDatalog(env)));
+  },
+  async read({ stateFile, env = process.env }): Promise<AdapterReadResult> {
     const files = await listBillFiles(locateAtomCodeDatalog(env));
-    if (!files.length) return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: 0 };
+    if (!files.length) return { ok: true, emitted: 0, rows: 0, events: [], state: null };
     const state = await readCursorState(stateFile);
+    // 源路径变更检测：游标里的老文件一个都没出现在当前扫描结果里 ⇒ 换了机器/改了家目录/搬了盘符
+    const knownFiles = Object.keys(state.files).length;
+    const pathsChanged = knownFiles > 0 && files.every(file => !(file in state.files));
     const events: CallEvent[] = [];
     const next: Record<string, number> = { ...state.files };
     for (const file of files) {
@@ -92,8 +100,7 @@ export const atomcodeAdapter: SourceAdapter = {
         schema_version: 1,
       });
     }
-    const written = await ledger.insertEvents(events);
-    await writeCursorState(stateFile, { version: 2, files: next });
-    return { ok: true, emitted: events.length, inserted: written.inserted, duplicates: written.duplicates, rows: files.length };
+    // 第一段只读：事件与游标快照交主进程，入账成功后才落盘
+    return { ok: true, emitted: events.length, rows: files.length, events, state: { version: 2, files: next }, pathsChanged };
   },
 };
