@@ -58,6 +58,7 @@ function route(ledger: Ledger, pathname: string, query: URLSearchParams): Record
       model: query.get('model') || undefined,
       source: query.get('source') || undefined,
       status: query.get('status') === 'ok' || query.get('status') === 'failed' ? query.get('status') as 'ok' | 'failed' : 'all',
+      breakdownBySource: query.get('breakdownBySource') === '1' || query.get('breakdownBySource') === 'true',
     };
     return ledger.summary(opts) as unknown as Record<string, unknown>;
   }

@@ -117,6 +117,16 @@ export interface EventFilter {
 export interface SummaryOptions extends EventFilter {
   /** 是否在 byDay 中补齐窗口内零调用日（默认 true）。 */
   fillDays?: boolean;
+  /** 是否按来源分解 byDay（日历多软件分色按需开启，默认 false）。 */
+  breakdownBySource?: boolean;
+}
+
+export interface SourceBreakdown {
+  key: string;
+  calls: number;
+  tokensIn: number;
+  tokensOut: number;
+  costTotal: number;
 }
 
 export interface DimAggregate {
@@ -140,6 +150,8 @@ export interface DimAggregate {
   cacheTokens: number;
   /** 缓存命中率 = cacheTokens / (tokensIn + cacheTokens)，分母为 0 返回 null。 */
   cacheHitRate: number | null;
+  /** 按来源分解（仅 breakdownBySource=true 时填充）。 */
+  bySource?: SourceBreakdown[];
 }
 
 export interface Summary {
@@ -465,7 +477,7 @@ export class Ledger {
       : opts.days && opts.days > 0 ? localDay(cutoffISO(opts.days)) : null;
     const to = isDateTimeString(opts.to) ? opts.to.slice(0, 10) : isDayString(opts.to) ? opts.to
       : localDay(new Date().toISOString());
-    const byDay = groupBy(rows, r => localDay(r.time));
+    const byDay = groupBy(rows, r => localDay(r.time), opts.breakdownBySource === true);
     if (opts.fillDays !== false && from && to && from <= to) {
       const filled = new Map(byDay.map(d => [d.key, d]));
       for (const day of enumerateDays(from, to)) {
@@ -519,6 +531,22 @@ export class Ledger {
   /** 按保留天数清理明细。 */
   async pruneBefore(cutoffISOValue: string): Promise<number> {
     this.db.run('DELETE FROM events WHERE time < ?', [cutoffISOValue]);
+    const removed = this.db.getRowsModified();
+    if (removed) await this.persist();
+    return removed;
+  }
+
+  /** 剔除指定错误/非 Agent 来源的历史汇总事件（用户明确要求剔除第三方汇总表时使用）。 */
+  async purgeSource(source: string): Promise<number> {
+    this.db.run('DELETE FROM events WHERE source = ?', [source]);
+    const removed = this.db.getRowsModified();
+    if (removed) await this.persist();
+    return removed;
+  }
+
+  /** 一次性迁移：清空旧 rollout JSONL 口径的 zcode 事件，改由 model_usage 全量精确重采。 */
+  async purgeLegacyZcode(): Promise<number> {
+    this.db.run("DELETE FROM events WHERE source = 'zcode'");
     const removed = this.db.getRowsModified();
     if (removed) await this.persist();
     return removed;
@@ -697,7 +725,8 @@ function emptyAggregate(key: string): DimAggregate {
   };
 }
 
-function aggregate(rows: EventRow[]): Omit<DimAggregate, 'key'> {
+function aggregate(rows: EventRow[], breakdownBySource = false): Omit<DimAggregate, 'key'> {
+  const sourceMap = breakdownBySource ? new Map<string, SourceBreakdown>() : null;
   const latencies: number[] = [];
   let okCalls = 0;
   let tokensIn = 0;
@@ -713,6 +742,14 @@ function aggregate(rows: EventRow[]): Omit<DimAggregate, 'key'> {
     if (row.tokens_in === null || row.tokens_out === null) missingTokens++;
     tokensIn += row.tokens_in ?? 0;
     tokensOut += row.tokens_out ?? 0;
+    if (sourceMap) {
+      const s = sourceMap.get(row.source) ?? { key: row.source, calls: 0, tokensIn: 0, tokensOut: 0, costTotal: 0 };
+      s.calls++;
+      s.tokensIn += row.tokens_in ?? 0;
+      s.tokensOut += row.tokens_out ?? 0;
+      s.costTotal += row.cost_amount ?? 0;
+      sourceMap.set(row.source, s);
+    }
     cacheTokens += (row.tokens_cache_read ?? 0) + (row.tokens_cache_write ?? 0);
     if (row.cost_amount === null) missingCost++;
     else {
@@ -735,10 +772,12 @@ function aggregate(rows: EventRow[]): Omit<DimAggregate, 'key'> {
     costBasis,
     cacheTokens,
     cacheHitRate: tokensIn + cacheTokens > 0 ? cacheTokens / (tokensIn + cacheTokens) : null,
+    ...(sourceMap ? { bySource: [...sourceMap.values()].sort((a, b) =>
+      (b.tokensIn + b.tokensOut) - (a.tokensIn + a.tokensOut)) } : {}),
   };
 }
 
-function groupBy(rows: EventRow[], keyOf: (row: EventRow) => string): DimAggregate[] {
+function groupBy(rows: EventRow[], keyOf: (row: EventRow) => string, breakdownBySource = false): DimAggregate[] {
   const buckets = new Map<string, EventRow[]>();
   for (const row of rows) {
     const key = keyOf(row);
@@ -748,6 +787,6 @@ function groupBy(rows: EventRow[], keyOf: (row: EventRow) => string): DimAggrega
     buckets.set(key, bucket);
   }
   return [...buckets.entries()]
-    .map(([key, bucket]) => ({ key, ...aggregate(bucket) }))
+    .map(([key, bucket]) => ({ key, ...aggregate(bucket, breakdownBySource) }))
     .sort((a, b) => (a.key === b.key ? 0 : a.key < b.key ? 1 : -1));
 }

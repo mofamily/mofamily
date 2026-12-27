@@ -3,6 +3,7 @@
 // 单价单位：每 1K tokens，币种 CNY；带 (默认) 口径，不伪装成实付。
 
 import type { PricingDoc, PriceRule } from './pricing.ts';
+import { BUILTIN_MODEL_PRICING } from './builtin-model-pricing.ts';
 
 const BASE = '2020-01-01';
 
@@ -25,6 +26,7 @@ export const DEFAULT_PRICING_RULES: PriceRule[] = [
   rule('opencode', 'opencode/deepseek-v4.1-flash', 0.001, 0.004),
   rule('deepseek-official', 'deepseek-v4-flash', 0.001, 0.004),
   rule('mofang', 'sensenova-6.8-flash', 0.002, 0.006),
+  ...BUILTIN_MODEL_PRICING,
 ];
 
 export function defaultPricingDoc(): PricingDoc {

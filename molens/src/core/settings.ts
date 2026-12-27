@@ -26,6 +26,16 @@ export interface MolensSettings {
   ingestIntervalSec: 15 | 60 | 300;
   /** 是否在 KPI 中显示延迟 P50/P95。 */
   showLatency: boolean;
+  /** 设备级颜色槽位注册表：source id → --viz-series-N（稳定不自动重排）。 */
+  colorSlots: Record<string, number | string>;
+  /** 年度总览是否跟随顶部时间窗口淡化窗口外日期。 */
+  calendarFollowWindow: boolean;
+  /** 日历子格强度指标：tokens（默认，与 KPI 主口径一致）/ calls / cost。 */
+  calendarIntensityMetric: 'tokens' | 'calls' | 'cost';
+  /** 左侧来源导航排序：calls（按量降序，默认）/ name（按名称）。 */
+  sourceSort: 'calls' | 'name';
+  /** 左侧来源栏宽度（px，140~280，可拖动）。 */
+  sourceRailWidth: number;
 }
 
 export function clampPricingMode(value: unknown): MolensSettings['defaultPricingMode'] {
@@ -48,6 +58,20 @@ export function clampIngestInterval(value: unknown): MolensSettings['ingestInter
   return value === 60 || value === 300 ? value : 15;
 }
 
+function clampRailWidth(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.min(280, Math.max(140, Math.round(value))) : 158;
+}
+
+function normalizeColorSlots(value: unknown): Record<string, number | string> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const out: Record<string, number | string> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 8) out[k] = v;
+    else if (typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v)) out[k] = v.toLowerCase();
+  }
+  return out;
+}
+
 export function clampRetentionDays(value: unknown): number {
   const n = Math.round(Number(value));
   if (!Number.isFinite(n)) return RETENTION_DEFAULT;
@@ -62,6 +86,8 @@ export function defaultSettings(): MolensSettings {
   return {
     retentionDays: RETENTION_DEFAULT, defaultPricingMode: 'builtin', sourceNavLayout: 'left',
     priceUnit: 'per1K', timePrecision: 'day', followCurrentTime: false, ingestIntervalSec: 15, showLatency: true,
+    colorSlots: {}, calendarFollowWindow: false, calendarIntensityMetric: 'tokens',
+    sourceSort: 'calls', sourceRailWidth: 158,
   };
 }
 
@@ -80,6 +106,12 @@ export async function loadSettings(dataDir: string): Promise<MolensSettings> {
       followCurrentTime: parsed.followCurrentTime === true,
       ingestIntervalSec: clampIngestInterval(parsed.ingestIntervalSec),
       showLatency: parsed.showLatency !== false,
+      colorSlots: normalizeColorSlots(parsed.colorSlots),
+      calendarFollowWindow: parsed.calendarFollowWindow === true,
+      calendarIntensityMetric: parsed.calendarIntensityMetric === 'calls' || parsed.calendarIntensityMetric === 'cost'
+        ? parsed.calendarIntensityMetric : 'tokens',
+      sourceSort: parsed.sourceSort === 'name' ? 'name' : 'calls',
+      sourceRailWidth: clampRailWidth(parsed.sourceRailWidth),
     };
   } catch {
     return defaultSettings();
@@ -96,6 +128,12 @@ export async function saveSettings(dataDir: string, settings: MolensSettings): P
     followCurrentTime: settings.followCurrentTime === true,
     ingestIntervalSec: clampIngestInterval(settings.ingestIntervalSec),
     showLatency: settings.showLatency !== false,
+    colorSlots: normalizeColorSlots(settings.colorSlots),
+    calendarFollowWindow: settings.calendarFollowWindow === true,
+    calendarIntensityMetric: settings.calendarIntensityMetric === 'calls' || settings.calendarIntensityMetric === 'cost'
+      ? settings.calendarIntensityMetric : 'tokens',
+    sourceSort: settings.sourceSort === 'name' ? 'name' : 'calls',
+    sourceRailWidth: clampRailWidth(settings.sourceRailWidth),
   };
   await atomicWrite(settingsFileOf(dataDir), JSON.stringify(normalized, null, 2));
   return normalized;

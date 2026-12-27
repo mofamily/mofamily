@@ -27,6 +27,8 @@ export interface SourceDescriptor {
   adapterImplemented?: boolean;
   /** 实测本机无 token 用量字段。 */
   noUsage?: boolean;
+  /** 用量口径：精确 usage / 估算上下文 / 无用量。 */
+  usageKind?: 'exact' | 'estimated' | 'none';
 }
 
 export interface CustomSourceConfig {
@@ -94,9 +96,9 @@ export const BUILTIN_SOURCES: SourceDescriptor[] = [
   },
   {
     id: 'qoder', label: 'Qoder', kind: 'adapter', granularity: 'single',
-    capabilities: [],
-    readOnly: true, enabled: false, adapterImplemented: true, paths: ['%APPDATA%/Qoder/User', '~/.qoder/state/nes_rate_limit.json'],
-    note: '只读诊断适配器已实现：本机未发现 token 用量字段（日志中的 token 为 machine token 告警），不造 token 事件、不猜数',
+    capabilities: ['cacheTokens', 'sessionId', 'backfill'],
+    readOnly: true, enabled: false, adapterImplemented: true, paths: ['~/.qoder/shared_client/cache/db/local.db'],
+    note: '专用只读适配器已实现（chat_message.token_info 精确 prompt/completion/cached_tokens）',
   },
   {
     id: 'codearts', label: 'CodeArts', kind: 'adapter', granularity: 'single',
@@ -113,8 +115,8 @@ export const BUILTIN_SOURCES: SourceDescriptor[] = [
   {
     id: 'zcode', label: 'ZCode', kind: 'adapter', granularity: 'single',
     capabilities: ['cacheTokens', 'backfill'],
-    readOnly: true, enabled: false, adapterImplemented: true, paths: ['~/.zcode/cli/rollout/model-io-*.jsonl'],
-    note: '专用只读适配器已实现（response.usage / providerMetadata 含缓存读）',
+    readOnly: true, enabled: false, adapterImplemented: true, paths: ['~/.zcode/cli/db/db.sqlite'],
+    note: '专用只读适配器已实现（model_usage 表逐次精确 input/output/缓存读）',
   },
   {
     id: 'minimax', label: 'MiniMax Code', kind: 'adapter', granularity: 'single',
@@ -124,9 +126,10 @@ export const BUILTIN_SOURCES: SourceDescriptor[] = [
   },
   {
     id: 'lingxi', label: 'WPS 灵犀 / 番茄小浣熊', kind: 'adapter', granularity: 'single',
-    capabilities: ['backfill'],
-    readOnly: true, enabled: false, adapterImplemented: true, paths: ['%APPDATA%/WPS 灵犀/app-server-data/state/accounts/*/sessions/*/rollout.jsonl'],
-    note: '专用只读适配器已实现（content.full_content.usage：input/output/total_tokens）',
+    capabilities: ['cacheTokens', 'backfill'],
+    readOnly: true, enabled: false, adapterImplemented: true,
+    paths: ['%APPDATA%/WPS 灵犀/app-server-data/state/accounts/*/sessions/*/rollout.jsonl', '~/.office-raccoon/agent/log/sessions/*.jsonl'],
+    note: '专用只读适配器已实现（rollout.jsonl + agent/log/sessions llm.response.data.usage 精确用量）',
   },
   {
     id: 'autoclaw', label: 'AutoClaw', kind: 'adapter', granularity: 'single',
@@ -135,16 +138,22 @@ export const BUILTIN_SOURCES: SourceDescriptor[] = [
     note: '专用只读适配器已实现（message.usage：input/output/cacheRead/cacheWrite），零用量错误行不造事件',
   },
   {
-    id: 'gcswitch', label: 'GC Switch', kind: 'adapter', granularity: 'daily',
-    capabilities: ['cost', 'calls', 'cacheTokens', 'backfill'],
-    readOnly: true, enabled: false, adapterImplemented: true, paths: ['~/.cc-switch/cc-switch.db'],
-    note: '专用只读适配器已实现（usage_daily_rollups 按日+app_type+model 聚合，含真实 USD 成本与请求数）',
-  },
-  {
     id: 'cagent', label: 'cagent', kind: 'adapter', granularity: 'single',
     capabilities: ['sessionId', 'cost', 'backfill'],
-    readOnly: true, enabled: false, adapterImplemented: true, paths: ['~/.cagent/session.db'],
+    readOnly: true, enabled: false, adapterImplemented: true, usageKind: 'exact', paths: ['~/.cagent/session.db'],
     note: '专用只读适配器已实现（sessions 表会话级 input/output/cost 汇总，非逐次请求计量）',
+  },
+  {
+    id: 'marvis', label: 'Marvis', kind: 'adapter', granularity: 'single',
+    capabilities: ['reasoningTokens', 'cacheTokens', 'backfill'],
+    readOnly: true, enabled: false, adapterImplemented: true, usageKind: 'exact', paths: ['~/.marvis/database/data.db'],
+    note: '专用只读适配器已实现（llm_token_usage 表逐日精确 input/output/thinking/cached）',
+  },
+  {
+    id: 'lingma', label: '灵码 Lingma', kind: 'adapter', granularity: 'single',
+    capabilities: ['cacheTokens', 'sessionId', 'backfill'],
+    readOnly: true, enabled: false, adapterImplemented: true, usageKind: 'exact', paths: ['~/.lingma/cache/db/local.db'],
+    note: '专用只读适配器已实现（chat_message.token_info 精确 prompt/completion/cached_tokens）',
   },
 ];
 
@@ -168,7 +177,6 @@ export const CANDIDATE_PATTERNS: CandidatePattern[] = [
   { id: 'ollama', label: 'Ollama', dirs: ['.ollama', 'Ollama'], files: ['(本地模型服务，非用量账本)'] },
   { id: 'anythingllm', label: 'AnythingLLM', dirs: ['anythingllm-desktop'] },
   { id: 'codearts', label: 'CodeArts', dirs: ['.codearts', 'codearts'], files: ['kernel/sessions/.session-repair.v1'] },
-  { id: 'gcswitch', label: 'GC Switch', dirs: ['.cc-switch', 'com.ccswitch.desktop'], files: ['backups/db_backup_*.db'] },
   { id: 'deepseek-harness', label: 'DeepSeek Harness', dirs: ['@deepseek-ai', '@deepseek-aidsh-desktop-updater'] },
   { id: 'qwen', label: '千问', dirs: ['.qwen', '.qwen-agent'] },
   { id: 'zcode', label: 'ZCode', dirs: ['.zcode', 'ZCode'], files: ['backup/*/tables.sqlite'] },
@@ -190,7 +198,7 @@ export const CANDIDATE_PATTERNS: CandidatePattern[] = [
   { id: 'kimi', label: 'Kimi', dirs: ['.kimi', '.kimi-webbridge'] },
   { id: 'workbuddy-ai', label: 'WorkBuddy AI', dirs: ['.workbuddy-ai'] },
   { id: 'opencode', label: 'OpenCode', dirs: ['.opencode', 'opencode'] },
-  { id: 'lingma-ide', label: 'Lingma IDE', dirs: ['.lingma', 'Tongyi Lingma'] },
+  { id: 'lingma', label: '灵码 Lingma', dirs: ['.lingma', 'Tongyi Lingma'], files: ['cache/db/local.db'] },
   { id: 'codebuddy', label: 'CodeBuddy', dirs: ['.codebuddy'] },
   { id: 'copilot', label: 'Copilot', dirs: ['.copilot'] },
   { id: 'agents', label: 'Agents 目录', dirs: ['.agents', '.cagent'] },
@@ -255,12 +263,24 @@ export async function discoverLocalSources(extraRoots: string[] = []): Promise<A
 /** 汇总内置 + 自定义 + 已启用候选的来源视图。 */
 /** 实测无 token 用量账本的目录（只读探测过，不臆造映射、不造事件）。 */
 const NO_USAGE_IDS = new Set([
-  'trae', 'ollama', 'doubao', 'marvis', 'qoderwork', 'lingma', 'lingma-ide', 'joycode',
+  'trae', 'ollama', 'doubao', 'qoderwork', 'lingma-ide', 'joycode', 'gemini', 'iflow',
   'chatbox', 'anythingllm', 'codebuddy', 'copilot', 'agents', 'air', 'qmind', 'workbuddy-ai',
 ]);
 
+/** 用量口径单一真源：驱动「用量状态」列。 */
+const USAGE_KIND: Record<string, 'exact' | 'estimated' | 'none'> = {
+  bridge: 'exact', mofang: 'estimated', dsh: 'exact', workbuddy: 'exact', claude: 'exact',
+  codex: 'exact', atomcode: 'estimated', qoder: 'exact', codearts: 'exact', qwen: 'exact',
+  zcode: 'exact', minimax: 'exact', lingxi: 'exact', autoclaw: 'exact',
+  cagent: 'exact', marvis: 'exact', lingma: 'exact',
+};
+
 export function listSources(doc: SourceDoc, candidates: Array<{ id: string; label: string; path: string }> = []): SourceDescriptor[] {
-  const list = BUILTIN_SOURCES.map(s => ({ ...s, paths: [...s.paths], noUsage: NO_USAGE_IDS.has(s.id) }));
+  const list = BUILTIN_SOURCES.map(s => ({
+    ...s, paths: [...s.paths],
+    usageKind: USAGE_KIND[s.id] ?? 'none',
+    noUsage: (USAGE_KIND[s.id] ?? 'none') === 'none',
+  }));
   for (const c of candidates) {
     if (list.some(s => s.id === c.id)) continue;
     list.push({
@@ -268,6 +288,7 @@ export function listSources(doc: SourceDoc, candidates: Array<{ id: string; labe
       capabilities: [], readOnly: true, enabled: doc.enabledCandidates.includes(c.id),
       paths: [c.path], note: NO_USAGE_IDS.has(c.id) ? '本机只读探测未发现 token 用量字段，不造事件' : '本机只读扫描发现，默认关闭，须手动启用',
       noUsage: NO_USAGE_IDS.has(c.id),
+      usageKind: USAGE_KIND[c.id] ?? 'none',
       adapterImplemented: false,
     });
   }
@@ -275,7 +296,7 @@ export function listSources(doc: SourceDoc, candidates: Array<{ id: string; labe
     list.push({
       id: custom.id, label: custom.label, kind: 'custom', granularity: custom.granularity,
       capabilities: [], readOnly: true, enabled: custom.enabled,
-      paths: [custom.path], note: `自定义来源（${custom.format}）`, noUsage: false, adapterImplemented: false,
+      paths: [custom.path], note: `自定义来源（${custom.format}）`, noUsage: false, usageKind: 'exact', adapterImplemented: false,
     });
   }
   return list;
