@@ -26,6 +26,7 @@ const api = {
   sourceStates: () => invoke('molens:source-states'),
   ingestSource: (id: string) => invoke('molens:ingest-source', id),
   adaptersProbe: () => invoke('molens:adapters-probe'),
+  envPaths: () => invoke('molens:env-paths'),
   creditsGet: () => invoke('molens:credits-get'),
   creditSnapshot: (input: unknown) => invoke('molens:credit-snapshot', input),
   creditEvent: (input: unknown) => invoke('molens:credit-event', input),

@@ -4,7 +4,7 @@
 // 全部本地，绝不联网调价。
 
 import { ref, computed, inject, onMounted } from 'vue';
-import { NButton, NInput, NInputNumber, NSelect, NTag, NEmpty } from 'naive-ui';
+import { NButton, NInput, NInputNumber, NSelect, NTag, NEmpty, NColorPicker } from 'naive-ui';
 import {
   molensApi, fmtTime, fmtPercent,
   type SourceView, type SourceDocView, type CustomSourceView,
@@ -12,9 +12,10 @@ import {
   type PricingValidateView, type SettingsView as SettingsViewData,
 } from '../api.ts';
 import { normalizeSoftware } from '../../../core/software.ts';
+import { resolveColorHex } from '../../../core/source-colors.ts';
 import { useUsageFilter } from '../composables/useUsageFilter.ts';
 
-const props = defineProps<{ wizardOnly?: boolean }>();
+const props = defineProps<{ wizardOnly?: boolean; creditsOnly?: boolean; pricingOnly?: boolean }>();
 const emit = defineEmits<{ (e: 'open-wizard'): void }>();
 const f = inject('usageFilter') as ReturnType<typeof useUsageFilter>;
 const settingsAction = inject('settingsAction', ref<string | null>(null));
@@ -46,7 +47,21 @@ const ADAPTER_TEMPLATES = [
 ] as const;
 const customForm = ref({ label: '', path: '', format: 'jsonl' as 'jsonl' | 'json', mappingText: '', adapterId: '' });
 const initPreview = ref<PricingInitView | null>(null);
+const envPaths = ref<{ home: string; appData: string; dataDir: string } | null>(null);
 const initDraft = ref<Array<PriceRuleView & { calls: number; tokens: number }>>([]);
+const wizardPage = ref(1);
+const pageSize = ref<15 | 50 | 100 | 200 | 500 | 1000>(15);
+const initQuery = ref('');
+const initUpstream = ref<string | null>(null);
+const filteredInitDraft = computed(() => {
+  const q = initQuery.value.trim().toLowerCase();
+  return initDraft.value.filter(d =>
+    (!initUpstream.value || d.upstream === initUpstream.value)
+    && (!q || `${d.upstream} ${d.model}`.toLowerCase().includes(q)));
+});
+const initUpstreamOptions = computed(() => [...new Set(initDraft.value.map(d => d.upstream))].sort().map(u => ({ label: u, value: u })));
+const wizardPages = computed(() => Math.max(1, Math.ceil(filteredInitDraft.value.length / pageSize.value)));
+const pagedInitDraft = computed(() => filteredInitDraft.value.slice((wizardPage.value - 1) * pageSize.value, wizardPage.value * pageSize.value));
 const initCreditRows = ref<Array<{ provider: string; balance: number; unit: string }>>([]);
 
 const filters = ref({ search: '', upstream: '', basis: 'all', effective: 'all', sort: 'calls' });
@@ -139,6 +154,21 @@ async function load(): Promise<void> {
   finally { loading.value = false; }
 }
 
+const isDark = () => document.documentElement.classList.contains('dark');
+
+async function assignSourceColor(sourceId: string, value: number | string): Promise<void> {
+  const next: Record<string, number | string> = { ...(settings.value?.colorSlots ?? {}) };
+  if (typeof value === 'string') {
+    next[sourceId] = value.toLowerCase();
+  } else if (value === 0) {
+    delete next[sourceId];
+  } else {
+    for (const [k, v] of Object.entries(next)) if (v === value) delete next[k];
+    next[sourceId] = value;
+  }
+  await setPreference({ colorSlots: next });
+}
+
 async function setPreference(patch: Parameters<typeof molensApi.settingsSave>[0]): Promise<void> {
   error.value = '';
   try {
@@ -225,6 +255,7 @@ async function openInitWizard(): Promise<void> {
   error.value = '';
   try {
     initPreview.value = await molensApi.pricingInit();
+    wizardPage.value = 1;
     initDraft.value = initPreview.value.models.map(m => ({
       ...(m.suggested ?? { upstream: m.upstream, model: m.model, currency: 'CNY', inputPer1K: 0, outputPer1K: 0 }),
       upstream: m.upstream, model: m.model, calls: m.calls, tokens: m.tokens,
@@ -237,7 +268,7 @@ async function openInitWizard(): Promise<void> {
 async function applyInitWizard(): Promise<void> {
   error.value = '';
   try {
-    const newRules: PriceRuleView[] = initDraft.value.map(d => ({
+    const newRules: PriceRuleView[] = initDraft.value.filter(d => d.calls > 0).map(d => ({
       upstream: d.upstream, model: d.model, currency: d.currency,
       inputPer1K: d.inputPer1K, outputPer1K: d.outputPer1K,
       cacheReadPer1K: d.cacheReadPer1K, cacheWritePer1K: d.cacheWritePer1K, reasoningPer1K: d.reasoningPer1K,
@@ -314,12 +345,9 @@ async function confirmImport(): Promise<void> {
 }
 
 const importText = ref('');
-const probeReports = ref<Awaited<ReturnType<typeof molensApi.adaptersProbe>>>([]);
 const SUB_TABS = [
   { key: 'sources', label: '数据来源' },
   { key: 'custom', label: '自定义来源' },
-  { key: 'pricing', label: '费率表' },
-  { key: 'credits', label: '积分余量' },
 ] as const;
 const subTab = ref<'sources' | 'custom' | 'pricing' | 'credits'>('sources');
 const sourceSearch = ref('');
@@ -332,22 +360,35 @@ function jumpTo(id: typeof subTab.value): void {
 const filteredSources = computed(() => {
   const q = sourceSearch.value.trim().toLowerCase();
   if (!q) return sources.value;
-  return sources.value.filter(s => `${s.label} ${s.note ?? ''} ${adapterStatus(s).label} ${collectStatus(s).label} ${(detailMap.value.get(s.id)?.paths ?? s.paths).join(' ')}`.toLowerCase().includes(q));
+  return sources.value.filter(s => `${s.label} ${s.note ?? ''} ${adapterStatus(s).label} ${usageStatus(s).label} ${accessStatus(s).label} ${collectStatus(s).label} ${(detailMap.value.get(s.id)?.paths ?? s.paths).join(' ')}`.toLowerCase().includes(q));
 });
 
 const sourceStates = ref<Record<string, { status: 'collecting' | 'collected' | 'failed'; at: string; inserted: number; error?: string }>>({});
 
 type StatusTag = { label: string; type: 'success' | 'warning' | 'default' | 'info' | 'error' };
 
-/** 适配状态（静态能力）：本机是否发现、是否有专用适配器。 */
+/** ① 适配状态：是否有专用适配器/内置接入（enabled 也算已适配）。 */
 function adapterStatus(s: SourceView): StatusTag {
-  if (s.adapterImplemented) return { label: '已适配', type: 'success' };
-  if (s.noUsage) return { label: '已发现 · 无用量', type: 'warning' };
-  if (detailMap.value.get(s.id)?.paths.length) return { label: '已发现 · 未适配', type: 'warning' };
+  if (s.enabled || s.adapterImplemented) return { label: '已适配', type: 'success' };
+  if (detailMap.value.get(s.id)?.paths.length || s.noUsage) return { label: '已发现 · 未适配', type: 'warning' };
   return { label: '未发现', type: 'default' };
 }
 
-/** 采集状态（动态运行）：是否接入、是否采到数据、是否正在采集。 */
+/** ② 用量状态：本机是否落盘可读取的消耗记录及口径。 */
+function usageStatus(s: SourceView): StatusTag {
+  if (s.usageKind === 'exact') return { label: '精确记录', type: 'success' };
+  if (s.usageKind === 'estimated') return { label: '估算记录', type: 'warning' };
+  return { label: '本机无记录', type: 'default' };
+}
+
+/** ③ 接入状态：是否已连上/检测到本机可用数据源。 */
+function accessStatus(s: SourceView): StatusTag {
+  const st = sourceStates.value[s.id];
+  const recent = settings.value?.lastIngest?.adapters?.find(a => a.id === s.id);
+  return (s.enabled || st || recent) ? { label: '已接入', type: 'success' } : { label: '未接入', type: 'default' };
+}
+
+/** ④ 采集状态：最近采集运行结果。 */
 function collectStatus(s: SourceView): StatusTag {
   const st = sourceStates.value[s.id];
   if (st?.status === 'collecting') return { label: '采集中', type: 'info' };
@@ -369,7 +410,8 @@ async function collectOne(id: string): Promise<void> {
     const res = await molensApi.ingestSource(id);
     sourceStates.value = await molensApi.sourceStates();
     if (!res.ok) { error.value = `${id} 采集失败：${res.error ?? '未知'}`; return; }
-    note.value = `${id} 单来源采集完成：新增 ${res.inserted ?? 0} 条 · ${fmtTime(res.at ?? nowIso())}`;
+    note.value = `${id} 单来源采集完成：新增 ${res.inserted ?? 0} 条 · 重放跳过 ${res.duplicates ?? 0} 条 · 扫描 ${res.rows ?? 0} 行 · ${fmtTime(res.at ?? nowIso())}`;
+    await f.loadSettings();
     if (f.summary.value) await f.refresh();
     await load();
   } catch (e) { error.value = (e as Error).message; }
@@ -377,15 +419,9 @@ async function collectOne(id: string): Promise<void> {
 
 function nowIso(): string { return new Date().toISOString(); }
 
-async function runProbes(): Promise<void> {
-  error.value = '';
-  try {
-    probeReports.value = await molensApi.adaptersProbe();
-    note.value = `只读探针完成：${probeReports.value.filter(p => p.found).length} / ${probeReports.value.length} 款发现候选数据文件`;
-  } catch (e) { error.value = (e as Error).message; }
-}
 
 onMounted(async () => {
+  envPaths.value = await molensApi.envPaths().catch(() => null);
   await load();
   if (props.wizardOnly) await openInitWizard();
 });
@@ -393,7 +429,7 @@ onMounted(async () => {
 
 <template>
   <div class="settings-extras">
-    <template v-if="!wizardOnly">
+    <template v-if="!wizardOnly && !creditsOnly && !pricingOnly">
     <div class="sub-tabs" role="tablist">
       <button v-for="t in SUB_TABS" :key="t.key" class="sub-tab" :class="{ active: subTab === t.key }"
         @click="jumpTo(t.key)">{{ t.label }}</button>
@@ -425,6 +461,11 @@ onMounted(async () => {
           :checked="settings?.showLatency !== false"
           @change="setPreference({ showLatency: ($event.target as HTMLInputElement).checked })" /> 显示延迟指标</label>
       </div>
+      <div class="pref-item">
+        <label class="pref-label"><input type="checkbox"
+          :checked="settings?.calendarFollowWindow === true"
+          @change="setPreference({ calendarFollowWindow: ($event.target as HTMLInputElement).checked })" /> 日历跟随时间窗口</label>
+      </div>
       <div class="pref-item pref-sync">
         <span class="pref-label">最近同步</span>
         <span class="mono">{{ settings?.lastIngest ? `${fmtTime(settings.lastIngest.at)} · ${settings.lastIngest.ok ? `+${settings.lastIngest.inserted} 条` : '失败'}`
@@ -434,12 +475,9 @@ onMounted(async () => {
 
     <div class="section-head">
       <h3 class="seg-title" style="margin: 0">数据来源与能力</h3>
-      <div class="head-actions">
-        <NButton size="tiny" @click="emit('open-wizard')">初始化向导</NButton>
-        <NButton size="tiny" quaternary @click="runProbes">适配器探针</NButton>
-      </div>
     </div>
-    <p class="note setting-hint">L1 墨桥入站 + L2 本机只读扫描（39 条预置 agent）+ L3 专用适配器 + L4 自定义来源。仅本机文件导入导出，绝不联网同步价目。</p>
+    <p class="note setting-hint">墨桥免费模型通路记账 + 14 款本机只读适配器（39 个候选 agent 中本机落盘者）+ 自定义来源模板。仅读取本机真实数据，绝不联网同步。</p>
+    <p v-if="envPaths" class="note setting-hint mono">本机数据根：{{ envPaths.home }} · APPDATA：{{ envPaths.appData }} · 墨镜账本：{{ envPaths.dataDir }}（换机自动适配；可用 MOLENS_HOME / MOLENS_APPDATA 覆盖，或在下方自定义来源指定任意只读路径）</p>
 
     <div v-if="importPreview" class="wizard-card">
       <div class="section-head"><h4 style="margin: 0; font-size: 13px">模板导入预览（molens-pricing/v1）</h4>
@@ -459,25 +497,18 @@ onMounted(async () => {
       <p v-else class="error">{{ (importPreview.errors ?? []).join(' | ') }}</p>
     </div>
 
-    <div v-if="probeReports.length" class="wizard-card">
-      <h4 style="margin: 0 0 8px; font-size: 13px">P2 只读适配器探针（仅列字段名，不读取正文）</h4>
-      <div v-for="p in probeReports" :key="p.id" class="note" style="margin-bottom: 4px">
-        <b>{{ p.label }}</b> · {{ p.found ? '已发现' : '未发现' }} · {{ p.verdict }} · 字段：{{ p.sampleKeys.join(', ') || '—' }} · {{ p.note }}
-      </div>
-    </div>
-
     <section id="sec-sources" class="anchor-section">
       <div class="rule-form filter-bar">
         <NInput v-model:value="sourceSearch" size="tiny" clearable placeholder="查询软件 / 状态 / 路径 / 口径说明" style="width: 300px" />
-        <span class="note">{{ filteredSources.length }} / {{ sources.length }} 个来源 · 13 款专用适配器已实现并注册</span>
+        <span class="note">{{ filteredSources.length }} / {{ sources.length }} 个来源 · 14 款专用适配器已实现并注册（仅统计本地 Agent 用量，已剔除第三方汇总表）</span>
       </div>
-      <div class="table-scroll fixed-table">
+      <div class="table-scroll fixed-table source-wrap">
         <table class="grid sticky-table source-table">
           <thead><tr>
             <th class="col-idx">#</th><th class="col-name">软件</th><th class="col-status">适配状态</th>
-            <th class="col-collect">采集状态</th>
+            <th class="col-usage">用量状态</th><th class="col-access">接入状态</th><th class="col-collect">采集状态</th>
             <th class="col-path">本机真实路径（只读）</th><th class="col-files">候选数据文件</th>
-            <th class="col-caps">能力</th><th class="col-note">口径说明</th><th class="col-op">操作</th>
+            <th class="col-caps">能力</th><th class="col-note">口径说明</th><th class="col-op">操作 / 色槽</th>
           </tr></thead>
           <tbody>
             <tr v-for="(s, idx) in filteredSources" :key="s.id">
@@ -485,6 +516,12 @@ onMounted(async () => {
               <td class="col-name">{{ s.label }}</td>
               <td class="col-status">
                 <NTag size="tiny" :type="adapterStatus(s).type" :bordered="false">{{ adapterStatus(s).label }}</NTag>
+              </td>
+              <td class="col-usage">
+                <NTag size="tiny" :type="usageStatus(s).type" :bordered="false">{{ usageStatus(s).label }}</NTag>
+              </td>
+              <td class="col-access">
+                <NTag size="tiny" :type="accessStatus(s).type" :bordered="false">{{ accessStatus(s).label }}</NTag>
               </td>
               <td class="col-collect">
                 <NTag size="tiny" :type="collectStatus(s).type" :bordered="false">{{ collectStatus(s).label }}</NTag>
@@ -497,13 +534,19 @@ onMounted(async () => {
                 <NTag v-for="c in s.capabilities" :key="c" size="tiny" :bordered="false" style="margin-right: 3px">{{ c }}</NTag>
                 <span v-if="!s.capabilities.length" class="note">—</span>
               </td>
-              <td class="note col-note" :title="s.note || '—'">{{ s.note || '—' }}</td>
+              <td class="note col-note" :title="s.noUsage ? '本机不落盘，自动采集无法获取；可经墨桥通路或对应产品账户页查看' : (s.note || '—')">
+                {{ s.noUsage ? '本机不落盘，自动采集无法获取；可经墨桥通路或对应产品账户页查看' : (s.note || '—') }}
+              </td>
               <td class="col-op">
                 <NButton v-if="s.enabled || s.adapterImplemented" size="tiny" quaternary
                   :disabled="collectStatus(s).label === '采集中'" @click="collectOne(s.id)">单采</NButton>
                 <NButton v-else-if="detailMap.get(s.id)?.paths.length && !s.noUsage" size="tiny" quaternary
                   @click="useDetectedPath(s.label, detailMap.get(s.id)!.paths[0])">带入路径</NButton>
                 <span v-else class="note">—</span>
+                <NColorPicker size="small" :show-alpha="false" :modes="['hex']"
+                  :value="resolveColorHex(s.id, settings?.colorSlots ?? {}, isDark())"
+                  title="点击选择颜色"
+                  @update:value="(v: string) => assignSourceColor(s.id, v)" />
               </td>
             </tr>
           </tbody>
@@ -517,28 +560,38 @@ onMounted(async () => {
     <div class="rule-form">
       <NInput v-model:value="customForm.label" size="tiny" placeholder="来源名称" style="width: 120px" />
       <NInput v-model:value="customForm.path" size="tiny" placeholder="只读文件路径" style="width: 260px" />
-      <NSelect v-model:value="customForm.format" size="tiny" style="width: 90px"
+      <NSelect v-model:value="customForm.format" size="tiny" consistent-menu-width style="width: 90px"
         :options="[{ label: 'JSONL', value: 'jsonl' }, { label: 'JSON', value: 'json' }]" />
-      <NSelect v-model:value="customForm.adapterId" size="tiny" style="width: 150px"
+      <NSelect v-model:value="customForm.adapterId" size="tiny" consistent-menu-width style="width: 190px"
         :options="[...ADAPTER_TEMPLATES]" title="选择已有适配器协议，填自己的路径即可解析；通用字段映射需自行配 mapping" />
       <NInput v-model:value="customForm.mappingText" size="tiny" placeholder="字段映射 JSON（通用模板用）" style="width: 210px" />
       <NButton size="tiny" type="primary" @click="addCustom">添加来源</NButton>
     </div>
     <div v-if="sourceDoc.custom.length" class="table-scroll fixed-table">
       <table class="grid sticky-table">
-        <thead><tr><th class="col-idx">#</th><th>名称</th><th>格式</th><th>适配器模板</th><th>路径（只读）</th><th class="col-op">操作</th></tr></thead>
+        <thead><tr><th class="col-idx">#</th><th>名称</th><th>格式</th><th>适配器模板</th><th>字段映射</th><th>路径（只读）</th><th class="col-op">操作 / 颜色</th></tr></thead>
         <tbody>
           <tr v-for="(c, idx) in sourceDoc.custom" :key="c.id">
             <td class="num col-idx">{{ idx + 1 }}</td>
             <td>{{ c.label }}</td><td class="mono">{{ c.format }}</td>
-            <td>{{ c.adapterId || '通用字段映射' }}</td><td class="mono">{{ c.path }}</td>
-            <td class="col-op"><NButton size="tiny" quaternary type="error" @click="removeCustom(c.id)">删除</NButton></td>
+            <td>{{ c.adapterId || '通用字段映射' }}</td>
+            <td class="mono" :title="c.mapping ? JSON.stringify(c.mapping) : '通用字段映射'">{{ c.mapping ? JSON.stringify(c.mapping).slice(0, 80) : '—（通用映射）' }}</td>
+            <td class="mono">{{ c.path }}</td>
+            <td class="col-op">
+              <NButton size="tiny" quaternary type="error" @click="removeCustom(c.id)">删除</NButton>
+              <NColorPicker size="small" :show-alpha="false" :modes="['hex']"
+                :value="resolveColorHex(c.id, settings?.colorSlots ?? {}, isDark())"
+                title="点击选择颜色"
+                @update:value="(v: string) => assignSourceColor(c.id, v)" />
+            </td>
           </tr>
         </tbody>
       </table>
     </div>
     </section>
+    </template>
 
+    <template v-if="pricingOnly">
     <section id="sec-pricing" class="anchor-section">
     <div class="section-head" style="margin-top: 20px">
       <h3 class="seg-title" style="margin: 0">本地费率表（显示单位：每 {{ unitName }} Tokens，内部按每 1K 存储）</h3>
@@ -604,31 +657,6 @@ onMounted(async () => {
     </div>
 
     </section>
-
-    <section id="sec-credits" class="anchor-section">
-    <h3 class="seg-title" style="margin-top: 20px">积分 / 余量（独立账本，不混入调用统计）</h3>
-    <div class="rule-form">
-      <NSelect v-model:value="credit.software" size="tiny" placeholder="软件" style="width: 150px" :options="softwareOptions" />
-      <NSelect v-model:value="credit.provider" size="tiny" placeholder="厂商/渠道" style="width: 160px" :options="upstreamOptions" />
-      <NInputNumber v-model:value="credit.balance" size="tiny" placeholder="余额" :min="0" style="width: 110px" />
-      <NInput v-model:value="credit.unit" size="tiny" placeholder="单位" style="width: 90px" />
-      <NButton size="tiny" type="primary" @click="addCredit">登记余额</NButton>
-    </div>
-    <NEmpty v-if="!credits.snapshots.length" description="暂无积分/余量记录（初始化或手动登记）" size="small" />
-    <div v-else class="table-scroll fixed-table">
-      <table class="grid sticky-table">
-        <thead><tr><th class="col-idx">#</th><th>软件</th><th>提供方</th><th class="num">余额</th><th>来源</th><th>采集时间</th></tr></thead>
-        <tbody>
-          <tr v-for="(s, idx) in credits.snapshots" :key="s.id">
-            <td class="num col-idx">{{ idx + 1 }}</td>
-            <td>{{ s.software }}</td><td>{{ s.provider }}</td>
-            <td class="num mono">{{ s.balance }} {{ s.unit }}</td>
-            <td>{{ s.source }}</td><td class="mono">{{ fmtTime(s.time) }}</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    </section>
     </template>
 
     <template v-if="wizardOnly || initDraft.length">
@@ -639,15 +667,21 @@ onMounted(async () => {
       <p class="note setting-hint">根据已采集账本自动生成费率草稿与余额登记行；这是初始化入口，不是日常配置页。仅写本地文件，不联网同步。</p>
       <div v-if="initDraft.length" class="wizard-card">
         <div class="section-head"><h4 style="margin: 0; font-size: 13px">初始化向导 · 费率草稿（含缓存三价）</h4>
-          <div class="head-actions"><NButton size="tiny" type="primary" @click="applyInitWizard">写入草稿</NButton>
+          <div class="head-actions"><NButton size="tiny" type="primary" @click="applyInitWizard">写入初始化数据</NButton>
             <NButton size="tiny" quaternary @click="initDraft = []">取消</NButton></div>
         </div>
-        <div class="table-scroll">
+        <div class="rule-form filter-bar">
+          <NInput v-model:value="initQuery" size="tiny" clearable placeholder="查询渠道 / 模型" style="width: 220px" />
+          <NSelect v-model:value="initUpstream" size="tiny" clearable placeholder="全部渠道" style="width: 150px"
+            :options="initUpstreamOptions" />
+          <NButton size="tiny" quaternary @click="initQuery = ''; initUpstream = null; wizardPage = 1">清空查询</NButton>
+        </div>
+        <div class="table-scroll" style="height: 420px; max-height: 420px; overflow: auto;">
           <table class="grid">
             <thead><tr><th>渠道</th><th>模型</th><th class="num">调用</th><th class="num">输入/{{ unitName }}</th>
               <th class="num">输出/{{ unitName }}</th><th class="num">缓存读/{{ unitName }}</th><th class="num">缓存写/{{ unitName }}</th><th class="num">推理/{{ unitName }}</th></tr></thead>
             <tbody>
-              <tr v-for="d in initDraft" :key="`${d.upstream}::${d.model}`">
+              <tr v-for="d in pagedInitDraft" :key="`${d.upstream}::${d.model}`">
                 <td>{{ d.upstream }}</td><td class="mono">{{ d.model }}</td><td class="num mono">{{ d.calls }}</td>
                 <td v-for="key in ['inputPer1K','outputPer1K','cacheReadPer1K','cacheWritePer1K','reasoningPer1K']" :key="key" class="num">
                   <NInputNumber :value="fromStored((d as unknown as Record<string, number | null | undefined>)[key])"
@@ -658,6 +692,19 @@ onMounted(async () => {
             </tbody>
           </table>
         </div>
+        <div class="pager" style="margin-top: 8px">
+          <span class="note">每页</span>
+          <NSelect :value="pageSize" size="tiny" style="width: 96px"
+            :options="[{ label: '15', value: 15 }, { label: '50', value: 50 }, { label: '100', value: 100 },
+              { label: '200', value: 200 }, { label: '500', value: 500 }, { label: '1000', value: 1000 }]"
+            @update:value="(v: 15 | 50 | 100 | 200 | 500 | 1000) => { pageSize = v; wizardPage = 1; }" />
+          <template v-if="wizardPages > 1">
+            <NButton size="tiny" :disabled="wizardPage <= 1" @click="wizardPage--">上一页</NButton>
+            <span class="note">第 {{ wizardPage }} / {{ wizardPages }} 页 · 共 {{ filteredInitDraft.length }} 条</span>
+            <NButton size="tiny" :disabled="wizardPage >= wizardPages" @click="wizardPage++">下一页</NButton>
+          </template>
+          <span v-else class="note">共 {{ filteredInitDraft.length }} 条</span>
+        </div>
         <div v-if="initCreditRows.length" style="margin-top: 12px; border-top: 1px solid var(--border); padding-top: 10px">
           <div class="section-head"><h4 style="margin: 0; font-size: 13px">余额登记（只需填数字，来源已预填）</h4>
             <NButton size="tiny" type="primary" @click="applyInitBalances">写入余额</NButton></div>
@@ -667,6 +714,32 @@ onMounted(async () => {
             <NInput v-model:value="row.unit" size="tiny" style="width: 88px" />
           </div>
         </div>
+      </div>
+    </template>
+
+    <template v-if="creditsOnly">
+      <h3 class="seg-title">积分消耗</h3>
+      <p class="note setting-hint">独立账本，按「软件 × 自然日」统计本机已落盘的积分/额度消耗，不推算 token、不跨软件合计；倍率与周期说明在详情中查看。本机无记录的软件由对应产品或墨桥通路提供。</p>
+      <div class="rule-form">
+        <NSelect v-model:value="credit.software" size="tiny" placeholder="软件" style="width: 150px" :options="softwareOptions" />
+        <NSelect v-model:value="credit.provider" size="tiny" placeholder="厂商/渠道" style="width: 160px" :options="upstreamOptions" />
+        <NInputNumber v-model:value="credit.balance" size="tiny" placeholder="余额" :min="0" style="width: 110px" />
+        <NInput v-model:value="credit.unit" size="tiny" placeholder="单位" style="width: 90px" />
+        <NButton size="tiny" type="primary" @click="addCredit">登记余额</NButton>
+      </div>
+      <NEmpty v-if="!credits.snapshots.length" description="暂无积分/余量记录（可在初始化向导或上方登记）" size="small" />
+      <div v-else class="table-scroll fixed-table">
+        <table class="grid sticky-table">
+          <thead><tr><th class="col-idx">#</th><th>软件</th><th>提供方</th><th class="num">余额</th><th>来源</th><th>采集时间</th></tr></thead>
+          <tbody>
+            <tr v-for="(s, idx) in credits.snapshots" :key="s.id">
+              <td class="num col-idx">{{ idx + 1 }}</td>
+              <td>{{ s.software }}</td><td>{{ s.provider }}</td>
+              <td class="num mono">{{ s.balance }} {{ s.unit }}</td>
+              <td>{{ s.source }}</td><td class="mono">{{ fmtTime(s.time) }}</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </template>
   </div>
@@ -680,6 +753,9 @@ onMounted(async () => {
 .settings-extras .pref-item { display: flex; align-items: center; gap: 8px; }
 .settings-extras .pref-sync { margin-left: auto; font-size: 11px; }
 .settings-extras .filter-bar { margin-top: 0; }
+/* 触发按钮只留色块+下拉箭头，隐藏 hex 文本；弹出面板 teleport 到 body，不受此规则影响 */
+.settings-extras .n-color-picker { width: 24px; flex-shrink: 0; }
+.settings-extras .n-color-picker__value { display: none !important; }
 .settings-extras .pager { display: flex; justify-content: flex-end; align-items: center; gap: 10px; margin-top: 8px; }
 .settings-extras .sub-tabs { position: sticky; top: 0; z-index: 12; display: flex; gap: 4px; padding: 6px 0 10px; background: var(--panel-glass); border-bottom: 1px solid var(--line); margin-bottom: 14px; }
 .settings-extras .sub-tab { border: 1px solid var(--line); border-radius: 8px; padding: 5px 12px; font-size: 12px; background: var(--panel); color: var(--ink); cursor: pointer; }
@@ -695,7 +771,19 @@ onMounted(async () => {
 .settings-extras .sticky-table thead .col-idx,
 .settings-extras .sticky-table thead .col-name,
 .settings-extras .sticky-table thead .col-op { z-index: 5; background: var(--panel2); }
-.settings-extras .source-table { min-width: 1420px; }
+/* 来源表：纵向仅由 .settings-content 统一滚动，表头 sticky 吸顶不随内容滚走；操作列加宽以完整容纳色槽下拉 */
+.settings-extras .source-wrap { max-height: none; overflow-x: auto; overflow-y: visible; }
+.settings-extras .source-table { min-width: 1820px; }
+.settings-extras .source-table .col-op { width: 140px; min-width: 140px; display: inline-flex; align-items: center; gap: 4px; }
+.settings-extras .source-table thead th { position: sticky; top: 0; z-index: 8; background: var(--panel2); }
+/* 横向滚动时表头左右固定列与列内容保持同向吸附，不随滚动消失 */
+.settings-extras .source-table thead th.col-idx { left: 0; z-index: 9; }
+.settings-extras .source-table thead th.col-name { left: 44px; z-index: 9; }
+.settings-extras .source-table thead th.col-op { right: 0; z-index: 9; }
+.settings-extras #sec-custom .col-op { width: 110px; min-width: 110px; display: inline-flex; align-items: center; gap: 4px; }
+.settings-extras #sec-custom .sticky-table { min-width: 1240px; }
+.settings-extras .source-table .col-usage { width: 104px; min-width: 104px; }
+.settings-extras .source-table .col-access { width: 96px; min-width: 96px; }
 .settings-extras .source-table .col-collect { width: 104px; min-width: 104px; }
 .settings-extras .source-table .col-name { width: 130px; min-width: 130px; position: sticky; left: 44px; z-index: 2; background: var(--panel2); }
 .settings-extras .source-table td.col-name { background: var(--panel); }

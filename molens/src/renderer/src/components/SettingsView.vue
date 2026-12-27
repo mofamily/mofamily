@@ -9,7 +9,7 @@ import { useUsageFilter } from '../composables/useUsageFilter.ts';
 import SettingsExtras from './SettingsExtras.vue';
 
 const f = inject('usageFilter') as ReturnType<typeof useUsageFilter>;
-const tab = ref<'sources' | 'wizard' | 'cleanup' | 'about'>('sources');
+const tab = ref<'sources' | 'pricing' | 'credits' | 'wizard' | 'cleanup' | 'about'>('sources');
 const settings = ref<SettingsViewData | null>(null);
 const bridge = ref<BridgeLedgerView | null>(null);
 const retention = ref<number>(180);
@@ -28,6 +28,7 @@ async function load(): Promise<void> {
   try {
     const [s, b, st] = await Promise.all([molensApi.settingsGet(), molensApi.bridgeLedger(), molensApi.stats()]);
     settings.value = s;
+    f.settings.value = s;
     retention.value = s.retentionDays;
     bridge.value = b;
     stats.value = { dataDir: st.dataDir, inboundDir: st.inboundDir, events: st.events };
@@ -48,6 +49,11 @@ async function save(): Promise<void> {
       followCurrentTime: settings.value?.followCurrentTime,
       ingestIntervalSec: settings.value?.ingestIntervalSec,
       showLatency: settings.value?.showLatency,
+      colorSlots: settings.value?.colorSlots,
+      calendarFollowWindow: settings.value?.calendarFollowWindow,
+      calendarIntensityMetric: settings.value?.calendarIntensityMetric,
+      sourceSort: settings.value?.sourceSort,
+      sourceRailWidth: settings.value?.sourceRailWidth,
     });
     settings.value = { ...settings.value, ...saved } as SettingsViewData;
     retention.value = saved.retentionDays;
@@ -117,7 +123,9 @@ onMounted(async () => {
   <div class="settings-shell">
     <aside class="settings-nav">
       <div class="settings-nav-title">设置</div>
-      <button class="settings-nav-item" :class="{ active: tab === 'sources' }" @click="tab = 'sources'">来源与费率</button>
+      <button class="settings-nav-item" :class="{ active: tab === 'sources' }" @click="tab = 'sources'">数据来源</button>
+      <button class="settings-nav-item" :class="{ active: tab === 'pricing' }" @click="tab = 'pricing'">费率与定价</button>
+      <button class="settings-nav-item" :class="{ active: tab === 'credits' }" @click="tab = 'credits'">积分消耗</button>
       <button class="settings-nav-item" :class="{ active: tab === 'wizard' }" @click="tab = 'wizard'">初始化向导</button>
       <button class="settings-nav-item danger-nav" :class="{ active: tab === 'cleanup' }" @click="tab = 'cleanup'">清理策略</button>
       <button class="settings-nav-item" :class="{ active: tab === 'about' }" @click="tab = 'about'">关于</button>
@@ -129,14 +137,6 @@ onMounted(async () => {
 
       <template v-if="tab === 'sources'">
         <div class="pref-row">
-          <span class="pref-label">默认价目模式</span>
-          <NRadioGroup :value="settings?.defaultPricingMode ?? 'builtin'" size="small"
-            @update:value="(v: 'builtin' | 'missing') => setPricingMode(v)">
-            <NRadio value="builtin">内置默认价目优先（可覆盖）</NRadio>
-            <NRadio value="missing">不套用默认价目（缺价目不猜数）</NRadio>
-          </NRadioGroup>
-        </div>
-        <div class="pref-row">
           <span class="pref-label">来源导航位置</span>
           <NRadioGroup :value="settings?.sourceNavLayout ?? 'left'" size="small"
             @update:value="(v: 'left' | 'top') => setNavLayout(v)">
@@ -145,6 +145,22 @@ onMounted(async () => {
           </NRadioGroup>
         </div>
         <SettingsExtras @open-wizard="tab = 'wizard'" />
+      </template>
+
+      <template v-else-if="tab === 'pricing'">
+        <div class="pref-row">
+          <span class="pref-label">默认价目模式</span>
+          <NRadioGroup :value="settings?.defaultPricingMode ?? 'builtin'" size="small"
+            @update:value="(v: 'builtin' | 'missing') => setPricingMode(v)">
+            <NRadio value="builtin">内置默认价目优先（可覆盖）</NRadio>
+            <NRadio value="missing">不套用默认价目（缺价目不猜数）</NRadio>
+          </NRadioGroup>
+        </div>
+        <SettingsExtras pricing-only />
+      </template>
+
+      <template v-else-if="tab === 'credits'">
+        <SettingsExtras credits-only />
       </template>
 
       <template v-else-if="tab === 'wizard'">
@@ -157,11 +173,11 @@ onMounted(async () => {
             <span class="danger-icon">!</span>
             <div>
               <h3 class="seg-title" style="margin: 0; color: var(--danger)">危险区 · 清理策略</h3>
-              <p class="note" style="margin: 4px 0 0">清理会永久删除超过保留期的明细与已消费缓冲文件，不可撤销。</p>
+              <p class="note" style="margin: 4px 0 0">仅清理墨镜自身存储（ledger.db 明细与墨镜 inbound 缓冲），不触碰任何第三方 Agent 的数据文件；删除不可撤销。</p>
             </div>
           </div>
           <div class="setting-row" data-testid="retention-row">
-            <span class="setting-label">明细保留天数</span>
+            <span class="setting-label">本机明细保留天数</span>
             <NInputNumber v-model:value="retention" size="small" style="width: 130px"
               :min="settings?.bounds.min ?? 30" :max="settings?.bounds.max ?? 720" :step="10" />
             <NButton size="small" :loading="saving" :disabled="cleaning || previewing" @click="save">仅保存</NButton>
@@ -170,7 +186,7 @@ onMounted(async () => {
           </div>
           <p class="note setting-hint">
             默认 {{ settings?.bounds.default ?? 180 }} 天（范围 {{ settings?.bounds.min ?? 30 }} ~ {{ settings?.bounds.max ?? 720 }} 天）。
-            清理只删 events 明细；聚合按需重算，无独立留存。已消费的旧缓冲文件超过保留天数自动回收（被数据源占用时跳过，下轮重试）。
+            只删墨镜 ledger.db 中超过保留期的 events 明细与墨镜 inbound 缓冲文件；汇总按保留期内明细实时重算，清理后同步缩小。绝不修改或删除第三方 Agent 的用量文件。
             <span v-if="settings?.lastCleanup" class="mono">上次清理：{{ fmtTime(settings.lastCleanup.at) }}（{{ settings.lastCleanup.removedEvents }} 条）</span>
           </p>
         </div>
@@ -223,7 +239,8 @@ onMounted(async () => {
 .settings-nav-item:hover { background: var(--primary-weak); }
 .settings-nav-item.active { background: var(--primary-weak); color: var(--primary); font-weight: 600; }
 .settings-nav-item.danger-nav.active { background: var(--danger-surface, #fdecec); color: var(--danger); }
-.settings-content { flex: 1; min-width: 0; }
+.settings-content { flex: 1; min-width: 0; height: 100%; overflow-y: auto; overscroll-behavior: contain; padding-right: 6px; }
+.settings-nav { position: sticky; top: 0; align-self: flex-start; }
 .pref-row { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 10px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; }
 .pref-label { font-size: 13px; color: var(--ink); min-width: 96px; }
 .danger-zone { border: 1.5px solid var(--danger); border-radius: 14px; padding: 18px; background: var(--danger-surface, transparent); }

@@ -7,9 +7,15 @@ import { NButton, NSelect, NTag, NEmpty, NDatePicker, NCheckbox, NTooltip } from
 import { molensApi, fmtPercent, fmtTokens, fmtInt, fmtLatency, fmtCost, fmtTime, type DimAggregateView } from '../api.ts';
 import { QUICK_OPTIONS, MIN_DATE, type useUsageFilter } from '../composables/useUsageFilter.ts';
 import { normalizeSoftware } from '../../../core/software.ts';
+import { sourceColorVar, sourceBadge } from '../../../core/source-colors.ts';
 import CalendarHeatmap from './CalendarHeatmap.vue';
 
 const f = inject('usageFilter') as ReturnType<typeof useUsageFilter>;
+function todayLocal(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
 const openSettings = inject('openSettings', (_action?: string) => {});
 
 const SECTIONS = [
@@ -23,7 +29,7 @@ type SectionKey = typeof SECTIONS[number]['key'];
 const section = ref<SectionKey>('logs');
 const expandedRow = ref<string | null>(null);
 const page = ref(1);
-const PAGE_SIZE = 50;
+const pageSize = ref<15 | 50 | 100 | 200 | 500 | 1000>(15);
 const compact = ref(false);
 const showAllDays = ref(false);
 const dateRange = ref<[string, string] | null>(null);
@@ -36,12 +42,39 @@ const SOURCE_LABEL: Record<string, string> = {
 const sourceList = computed(() => {
   const base = f.globalSummary.value ?? f.summary.value;
   const counts = new Map((base?.bySource ?? []).map(s => [s.key, s.calls]));
+  const slots = f.settings.value?.colorSlots ?? {};
   const list = (f.stats.value?.sources ?? []).map(s => ({
     id: s, label: SOURCE_LABEL[s] ?? (s.startsWith('custom-') ? `自定义：${s}` : s),
-    calls: counts.get(s) ?? 0,
+    calls: counts.get(s) ?? 0, badge: sourceBadge(s), color: sourceColorVar(s, slots),
   }));
-  return [{ id: '', label: '全部', calls: base?.calls ?? 0 }, ...list];
+  const sorted = f.settings.value?.sourceSort === 'name'
+    ? [...list].sort((a, b) => a.label.localeCompare(b.label))
+    : [...list].sort((a, b) => b.calls - a.calls || a.label.localeCompare(b.label));
+  return [{ id: '', label: '全部', calls: base?.calls ?? 0, badge: '', color: '' }, ...sorted];
 });
+
+function setSourceSort(sort: 'calls' | 'name'): void {
+  void molensApi.settingsSave({ sourceSort: sort }).then(saved => {
+    if (f.settings.value) Object.assign(f.settings.value, saved);
+  });
+}
+
+function startRailResize(event: MouseEvent): void {
+  event.preventDefault();
+  const startX = event.clientX;
+  const startW = f.settings.value?.sourceRailWidth ?? 158;
+  const onMove = (e: MouseEvent) => {
+    const w = Math.min(280, Math.max(140, startW + e.clientX - startX));
+    if (f.settings.value) f.settings.value.sourceRailWidth = w;
+  };
+  const onUp = () => {
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+    void molensApi.settingsSave({ sourceRailWidth: f.settings.value?.sourceRailWidth ?? 158 });
+  };
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+}
 
 const CATEGORY_LABEL: Record<string, string> = {
   timeout: '超时', ratelimit: '限流', rejected: '拒绝', network: '网络', other: '其他',
@@ -91,8 +124,11 @@ const filteredRows = computed(() => {
   });
 });
 
-const pagedRows = computed(() => filteredRows.value.slice((page.value - 1) * PAGE_SIZE, page.value * PAGE_SIZE));
-const totalPages = computed(() => Math.max(1, Math.ceil(filteredRows.value.length / PAGE_SIZE)));
+const pagedRows = computed(() => filteredRows.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value));
+const pagedRankRows = computed(() => rankRows.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value));
+const activeCount = computed(() => section.value === 'logs' ? filteredRows.value.length : rankRows.value.length);
+const totalPages = computed(() => Math.max(1, Math.ceil(activeCount.value / pageSize.value)));
+const showRaw = ref<string | null>(null);
 
 const basisText = computed(() => {
   const s = f.summary.value;
@@ -168,21 +204,32 @@ onUnmounted(() => scrollEl?.removeEventListener('scroll', onScroll));
 </script>
 
 <template>
-  <div class="usage-view">
+  <div class="usage-view" :style="{ '--rail-w': `${f.settings.value?.sourceRailWidth ?? 158}px` }">
     <aside v-if="f.sourceNavLayout.value === 'left'" class="source-rail">
-      <div class="source-rail-title">采集来源</div>
+      <div class="source-rail-title">
+        <span>采集来源</span>
+        <button class="sort-toggle" :title="f.settings.value?.sourceSort === 'calls' ? '当前按调用量排序，点击切按名称' : '当前按名称排序，点击切按调用量'"
+          @click="setSourceSort(f.settings.value?.sourceSort === 'calls' ? 'name' : 'calls')">
+          {{ f.settings.value?.sourceSort === 'calls' ? '量 ⇄' : '名 ⇄' }}
+        </button>
+      </div>
       <button v-for="s in sourceList" :key="s.id" class="source-item"
         :class="{ active: f.source.value === s.id }" @click="f.setSource(s.id)">
-        <span>{{ s.label }}</span>
+        <span class="source-name" :title="s.label">
+          <span v-if="s.id" class="source-dot" :style="{ background: s.color }">{{ s.badge }}</span>
+          <span class="source-label">{{ s.label }}</span>
+        </span>
         <span class="source-count mono">{{ s.calls }}</span>
       </button>
-      <p class="note source-foot">点击来源筛选整页</p>
+      <p class="note source-foot">点击来源筛选整页 · 可拖右侧边调整宽度</p>
     </aside>
+    <div v-if="f.sourceNavLayout.value === 'left'" class="rail-resizer" title="拖动调整来源栏宽度" @mousedown="startRailResize" />
 
     <div class="usage-main">
       <div v-if="f.sourceNavLayout.value === 'top'" class="source-pills">
         <NButton v-for="s in sourceList" :key="s.id" size="tiny" quaternary
           :type="f.source.value === s.id ? 'primary' : 'default'" @click="f.setSource(s.id)">
+          <span v-if="s.id" class="source-dot" :style="{ background: s.color }">{{ s.badge }}</span>
           {{ s.label }} <span class="mono">{{ s.calls }}</span>
         </NButton>
       </div>
@@ -201,9 +248,6 @@ onUnmounted(() => scrollEl?.removeEventListener('scroll', onScroll));
           <label v-if="isMinute" class="follow-check"><input type="checkbox"
             :checked="f.settings.value?.followCurrentTime === true"
             @change="setFollowCurrent(($event.target as HTMLInputElement).checked)" /> 结束跟随当前</label>
-          <NSelect :value="f.upstream.value || null" size="tiny" clearable placeholder="全部模型渠道" title="按模型供应商/渠道筛选，与左侧「采集来源」是不同维度" style="width: 140px"
-            :options="(f.stats.value?.upstreams ?? []).map(u => ({ label: u, value: u }))"
-            @update:value="(v: string | null) => { f.upstream.value = v ?? ''; void f.refresh(); }" />
           <NSelect :value="f.status.value" size="tiny" style="width: 106px"
             :options="[{ label: '全部状态', value: 'all' }, { label: '仅成功', value: 'ok' }, { label: '仅失败', value: 'failed' }]"
             @update:value="(v: 'all' | 'ok' | 'failed') => { f.status.value = v; void f.refresh(); }" />
@@ -270,7 +314,10 @@ onUnmounted(() => scrollEl?.removeEventListener('scroll', onScroll));
             </div>
           </div>
 
-          <CalendarHeatmap :year="f.calendarYear.value" :source="f.source.value" :first-event-day="f.stats.value?.firstTime?.slice(0, 10) ?? null" @update:year="f.setCalendarYear"
+          <CalendarHeatmap :year="f.calendarYear.value" :source="f.source.value" :first-event-day="f.stats.value?.firstTime?.slice(0, 10) ?? null"
+            :win-from="f.mode.value === 'all' ? MIN_DATE : f.from.value || MIN_DATE"
+            :win-to="f.mode.value === 'all' ? todayLocal() : f.to.value || todayLocal()"
+            @update:year="f.setCalendarYear"
             @select-day="f.selectDay" @select-month="f.selectMonth"
             @select-range="f.setCustomRange" />
 
@@ -314,8 +361,8 @@ onUnmounted(() => scrollEl?.removeEventListener('scroll', onScroll));
                   <th class="num">缓存命中</th><th class="num">成本</th><th class="num">P95</th>
                 </tr></thead>
                 <tbody>
-                  <tr v-for="(row, idx) in rankRows" :key="row.key" class="rank-row" :class="{ selected: isDownshiftActive(row.key) }">
-                    <td class="num col-idx">{{ idx + 1 }}</td>
+                  <tr v-for="(row, idx) in pagedRankRows" :key="row.key" class="rank-row" :class="{ selected: isDownshiftActive(row.key) }">
+                    <td class="num col-idx">{{ (page - 1) * pageSize + idx + 1 }}</td>
                     <td><NCheckbox :checked="isDownshiftActive(row.key)" @update:checked="toggleDownshift(row.key, false)" /></td>
                     <td class="mono rank-name" @click="toggleDownshift(row.key, true)">{{ row.key }}</td>
                     <td @click="toggleDownshift(row.key, true)"><span class="bar" :style="{ width: `${Math.max(2, (row.calls / maxRankCalls) * 100)}%` }" /></td>
@@ -346,7 +393,7 @@ onUnmounted(() => scrollEl?.removeEventListener('scroll', onScroll));
                   <tbody>
                     <template v-for="(row, idx) in pagedRows" :key="row.id">
                       <tr class="event-row" @click="expandedRow = expandedRow === row.id ? null : row.id">
-                        <td class="num col-idx">{{ (page - 1) * PAGE_SIZE + idx + 1 }}</td>
+                        <td class="num col-idx">{{ (page - 1) * pageSize + idx + 1 }}</td>
                         <td class="mono">{{ fmtTime(row.time) }}</td>
                         <td>{{ normalizeSoftware(row.software, row.upstream, row.source) }}</td>
                         <td><NTag size="tiny" :bordered="false">{{ row.source }}</NTag></td>
@@ -371,7 +418,14 @@ onUnmounted(() => scrollEl?.removeEventListener('scroll', onScroll));
                             <span><b>推理 Token：</b>{{ row.tokens_reasoning ?? '—' }}</span>
                             <span><b>会话：</b>{{ row.session_id || '—' }}</span>
                             <span><b>成本口径：</b>{{ row.cost_basis || '—' }}</span>
-                            <span class="raw-line"><b>原始负载：</b>{{ row.raw_payload || '—' }}</span>
+                            <span><b>HTTP 状态：</b>{{ row.http_status ?? '—' }}</span>
+                            <span><b>上报调用：</b>{{ row.calls_reported ?? '—' }}</span>
+                            <span class="raw-line">
+                              <NButton size="tiny" quaternary @click.stop="showRaw = showRaw === row.id ? null : row.id">
+                                {{ showRaw === row.id ? '收起原始负载' : '查看原始负载（排障用）' }}
+                              </NButton>
+                              <pre v-if="showRaw === row.id" class="raw-payload">{{ row.raw_payload || '—' }}</pre>
+                            </span>
                           </div>
                         </td>
                       </tr>
@@ -379,11 +433,19 @@ onUnmounted(() => scrollEl?.removeEventListener('scroll', onScroll));
                   </tbody>
                 </table>
               </div>
-              <div v-if="totalPages > 1" class="pager">
+            </div>
+            <div class="pager">
+              <span class="note">每页</span>
+              <NSelect :value="pageSize" size="tiny" style="width: 96px"
+                :options="[{ label: '15', value: 15 }, { label: '50', value: 50 }, { label: '100', value: 100 },
+                  { label: '200', value: 200 }, { label: '500', value: 500 }, { label: '1000', value: 1000 }]"
+                @update:value="(v: 15 | 50 | 100 | 200 | 500 | 1000) => { pageSize = v; page = 1; }" />
+              <template v-if="totalPages > 1">
                 <NButton size="tiny" :disabled="page <= 1" @click="page--">上一页</NButton>
-                <span class="note">第 {{ page }} / {{ totalPages }} 页 · 共 {{ filteredRows.length }} 条</span>
+                <span class="note">第 {{ page }} / {{ totalPages }} 页 · 共 {{ activeCount }} 条</span>
                 <NButton size="tiny" :disabled="page >= totalPages" @click="page++">下一页</NButton>
-              </div>
+              </template>
+              <span v-else class="note">共 {{ activeCount }} 条</span>
             </div>
           </section>
         </template>
@@ -393,15 +455,25 @@ onUnmounted(() => scrollEl?.removeEventListener('scroll', onScroll));
 </template>
 
 <style>
-.usage-view .source-rail { height: 100%; min-height: 0; border-right: 1px solid var(--line); padding: 14px 8px 16px; display: flex; flex-direction: column; gap: 4px; overflow-y: auto; background: var(--panel-glass); }
-.usage-view .source-rail-title { font-size: 12px; color: var(--muted); margin-bottom: 6px; padding-left: 6px; }
-.usage-view .source-item { display: flex; justify-content: space-between; align-items: center; gap: 4px; width: 100%; padding: 7px 6px; border: 0; border-radius: 8px; background: transparent; color: var(--ink); font-size: 12px; cursor: pointer; text-align: left; }
+.usage-view .source-rail { height: 100%; min-height: 0; border-right: 1px solid var(--line); padding: 14px 8px 16px; display: flex; flex-direction: column; gap: 4px; overflow-y: auto; background: var(--panel-glass); position: relative; }
+.usage-view .source-rail-title { display: flex; align-items: center; justify-content: space-between; gap: 4px; font-size: 12px; color: var(--muted); margin-bottom: 6px; padding-left: 6px; }
+.usage-view .sort-toggle { border: 1px solid var(--line); border-radius: 5px; background: var(--panel); color: var(--muted); font-size: 10px; padding: 1px 5px; cursor: pointer; white-space: nowrap; }
+.usage-view .source-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-view { position: relative; }
+.usage-view .rail-resizer { position: absolute; top: 0; left: calc(var(--rail-w, 158px) - 3px); width: 6px; height: 100%; cursor: col-resize; z-index: 20; }
+.usage-view .rail-resizer:hover { background: var(--primary-weak); }
+.usage-view .source-item { display: flex; justify-content: space-between; align-items: center; gap: 4px; width: 100%; padding: 7px 6px; border: 0; border-radius: 8px; background: transparent; color: var(--ink); font-size: 12px; cursor: pointer; text-align: left; white-space: nowrap; overflow: hidden; }
 .usage-view .source-item:hover { background: var(--primary-weak); }
 .usage-view .source-item.active { background: var(--primary-weak); color: var(--primary); font-weight: 600; }
-.usage-view .source-count { font-size: 11px; color: var(--muted); }
+.usage-view .source-count { font-size: 11px; color: var(--muted); flex-shrink: 0; }
+.usage-view .source-name { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.usage-view .source-dot { display: inline-flex; align-items: center; justify-content: center;
+  width: 15px; height: 15px; flex-shrink: 0; border-radius: 4px; font-size: 9px; font-weight: 600;
+  color: var(--card-foreground); }
 .usage-view .source-foot { margin-top: 12px; font-size: 10px; line-height: 1.5; }
-.usage-view .usage-main { flex: 1; min-width: 0; min-height: 0; height: 100%; max-height: 100%; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; }
-.usage-view .source-pills { display: flex; gap: 4px; flex-wrap: wrap; padding: 8px 16px 0; }
+.usage-view .usage-main { flex: 1; min-width: 0; min-height: 0; height: 100%; max-height: 100%; overflow-x: hidden; overflow-y: auto; overscroll-behavior: auto; display: flex; flex-direction: column; }
+.usage-view .source-pills { display: flex; gap: 4px; flex-wrap: wrap; padding: 8px 16px 0;
+  position: sticky; top: 0; z-index: 12; background: var(--panel); border-bottom: 1px solid var(--line); }
 .usage-view .filter-head { position: sticky; top: 0; z-index: 20; flex: 0 0 auto; background: var(--panel-glass); border-bottom: 1px solid var(--line); padding: 10px 16px; backdrop-filter: blur(10px); }
 .usage-view .usage-body { flex: 0 0 auto; padding: 4px 16px 24px; }
 .usage-view .filter-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
@@ -423,7 +495,12 @@ onUnmounted(() => scrollEl?.removeEventListener('scroll', onScroll));
 .tip-grid b { color: var(--ink); text-align: right; font-variant-numeric: tabular-nums; }
 .usage-view .bar { display: inline-block; height: 8px; border-radius: 4px; background: var(--success); opacity: .75; min-width: 2px; }
 .usage-view .low-rate { color: var(--danger); }
-.usage-view .fixed-table { max-height: 420px; overflow: auto; }
+/* 表格高度固定 420px，数据多时在表内滚动；滚到底后自然冒泡外层，避免卡住 */
+/* flex:0 0 420px 彻底锁死高度，避免被 .usage-main 拉伸到内容高度导致表格无滚动视口 */
+.usage-view .fixed-table { flex: 0 0 420px; width: 100%; max-width: 100%; height: 420px; min-height: 420px; max-height: 420px;
+  overflow: auto; overscroll-behavior: auto; scrollbar-gutter: stable; }
+.usage-view .fixed-table table { min-width: 100%; }
+.usage-view .fixed-table thead th { position: sticky; top: 0; z-index: 4; }
 .usage-view .fixed-table .col-idx { position: sticky; left: 0; z-index: 2; background: var(--panel2); }
 .usage-view .fixed-table thead .col-idx { z-index: 5; }
 .usage-view .fixed-table td.col-idx { background: var(--panel); }
@@ -433,7 +510,10 @@ onUnmounted(() => scrollEl?.removeEventListener('scroll', onScroll));
 .usage-view .rank-name:hover { color: var(--primary); }
 .usage-view .detail-tr td { background: var(--panel2); white-space: normal; }
 .usage-view .detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 16px; font-size: 11px; color: var(--muted); }
-.usage-view .raw-line { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.usage-view .raw-line { grid-column: 1 / -1; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.usage-view .raw-payload { max-height: 160px; max-width: 100%; overflow: auto; margin: 0; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--panel2); color: var(--ink);
+  font-family: Consolas, monospace; font-size: 10px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .usage-view .downshift-bar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
 .usage-view .back-row { display: flex; gap: 10px; align-items: center; margin-bottom: 8px; }
 .usage-view .pager { display: flex; justify-content: flex-end; align-items: center; gap: 10px; margin-top: 8px; }

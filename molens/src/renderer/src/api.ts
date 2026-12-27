@@ -42,6 +42,7 @@ export interface DimAggregateView {
   costBasis: Record<string, number>;
   cacheTokens: number;
   cacheHitRate: number | null;
+  bySource?: Array<{ key: string; calls: number; tokensIn: number; tokensOut: number; costTotal: number }>;
 }
 
 export interface SummaryView {
@@ -187,6 +188,7 @@ export interface SourceView {
   note?: string;
   adapterImplemented?: boolean;
   noUsage?: boolean;
+  usageKind?: 'exact' | 'estimated' | 'none';
 }
 
 export interface PricingTemplateView {
@@ -240,6 +242,11 @@ export interface SettingsView {
   followCurrentTime: boolean;
   ingestIntervalSec: 15 | 60 | 300;
   showLatency: boolean;
+  colorSlots: Record<string, number | string>;
+  calendarFollowWindow: boolean;
+  calendarIntensityMetric: 'tokens' | 'calls' | 'cost';
+  sourceSort: 'calls' | 'name';
+  sourceRailWidth: number;
   bounds: { default: number; min: number; max: number };
   lastCleanup: { at: string; removedEvents: number } | null;
   lastIngest: IngestStatusView | null;
@@ -298,8 +305,9 @@ const bridge = (window as unknown as { molens: {
   pricingImport: (input: { jsonText: string; strategy: 'skip' | 'overwrite' }) => Promise<PricingImportResultView>;
   ingestStatus: () => Promise<IngestStatusView | null>;
   sourceStates: () => Promise<Record<string, { status: 'collecting' | 'collected' | 'failed'; at: string; inserted: number; error?: string }>>;
-  ingestSource: (id: string) => Promise<{ ok: boolean; inserted?: number; status?: string; at?: string; error?: string }>;
+  ingestSource: (id: string) => Promise<{ ok: boolean; inserted?: number; duplicates?: number; rows?: number; status?: string; at?: string; error?: string }>;
   adaptersProbe: () => Promise<Array<{ id: string; label: string; found: boolean; paths: string[]; sampleKeys: string[]; verdict: string; note: string }>>;
+  envPaths: () => Promise<{ home: string; appData: string; dataDir: string }>;
   creditsGet: () => Promise<CreditsView>;
   creditSnapshot: (input: Record<string, unknown>) => Promise<CreditSnapshotView>;
   creditEvent: (input: Record<string, unknown>) => Promise<CreditEventView>;
@@ -309,7 +317,7 @@ const bridge = (window as unknown as { molens: {
   sourcesDetailed: () => Promise<Array<{ id: string; label: string; paths: string[]; files: string[] }>>;
   sourcesSave: (doc: Record<string, unknown>) => Promise<SourceView[]>;
   settingsGet: () => Promise<SettingsView>;
-  settingsSave: (patch: Partial<Pick<SettingsView, 'retentionDays' | 'defaultPricingMode' | 'sourceNavLayout' | 'priceUnit' | 'timePrecision' | 'followCurrentTime' | 'ingestIntervalSec' | 'showLatency'>>) => Promise<SettingsView & { cleanup?: CleanupView }>;
+  settingsSave: (patch: Partial<Pick<SettingsView, 'retentionDays' | 'defaultPricingMode' | 'sourceNavLayout' | 'priceUnit' | 'timePrecision' | 'followCurrentTime' | 'ingestIntervalSec' | 'showLatency' | 'colorSlots' | 'calendarFollowWindow' | 'calendarIntensityMetric' | 'sourceSort' | 'sourceRailWidth'>>) => Promise<SettingsView & { cleanup?: CleanupView }>;
   cleanupPreview: (retentionDays?: number) => Promise<CleanupPreviewView>;
   cleanup: () => Promise<CleanupView>;
   themeGet: () => Promise<'system' | 'light' | 'dark'>;
@@ -334,6 +342,7 @@ export const molensApi = {
   sourceStates: () => bridge.sourceStates(),
   ingestSource: (id: string) => bridge.ingestSource(id),
   adaptersProbe: () => bridge.adaptersProbe(),
+  envPaths: () => bridge.envPaths(),
   creditsGet: () => bridge.creditsGet(),
   creditSnapshot: (input: Record<string, unknown>) => bridge.creditSnapshot(clean(input)),
   creditEvent: (input: Record<string, unknown>) => bridge.creditEvent(clean(input)),
@@ -343,7 +352,7 @@ export const molensApi = {
   sourcesDetailed: () => bridge.sourcesDetailed(),
   sourcesSave: (doc: Record<string, unknown>) => bridge.sourcesSave(clean(doc)),
   settingsGet: () => bridge.settingsGet(),
-  settingsSave: (patch: Partial<Pick<SettingsView, 'retentionDays' | 'defaultPricingMode' | 'sourceNavLayout' | 'priceUnit' | 'timePrecision' | 'followCurrentTime' | 'ingestIntervalSec'>>) => bridge.settingsSave(clean(patch)),
+  settingsSave: (patch: Parameters<typeof bridge.settingsSave>[0]) => bridge.settingsSave(clean(patch)),
   cleanupPreview: (retentionDays?: number) => bridge.cleanupPreview(retentionDays),
   cleanup: () => bridge.cleanup(),
   themeGet: () => bridge.themeGet(),

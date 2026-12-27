@@ -16,8 +16,11 @@ import { mergePricing, defaultPricingDoc } from '../src/core/default-pricing.ts'
 import { defaultSettings, loadSettings, saveSettings } from '../src/core/settings.ts';
 import { CANDIDATE_PATTERNS, discoverLocalSourcesDetailed } from '../src/core/sources/registry.ts';
 import { validateTemplate, exportTemplate, previewImport } from '../src/core/pricing-template.ts';
-import { ADAPTERS, workbuddyAdapter, claudeAdapter, codexAdapter, atomcodeAdapter, qoderAdapter, gcswitchAdapter, cagentAdapter } from '../src/core/sources/adapters/index.ts';
+import { ADAPTERS, workbuddyAdapter, claudeAdapter, codexAdapter, atomcodeAdapter, qoderUsageAdapter, cagentAdapter } from '../src/core/sources/adapters/index.ts';
+import { marvisAdapter, lingmaAdapter, zcodeAdapter } from '../src/core/sources/adapters/sqlite-specs.ts';
 import { makeSessionAdapter, CODEARTS_SPEC, QWEN_SPEC, MINIMAX_SPEC } from '../src/core/sources/adapters/session-specs.ts';
+import { ensureColorSlots, sourceSlot, sourceColorVar, sourceBadge, intensityOpacity, intensityTextVar } from '../src/core/source-colors.ts';
+import { readCursorState, writeCursorState, safeAdvanceOffset } from '../src/core/sources/adapters/state.ts';
 
 const now = () => new Date().toISOString();
 const dayOf = (offset = 0) => localDay(new Date(Date.now() - offset * 86400_000).toISOString());
@@ -225,6 +228,11 @@ test('v1.1：software 归一化把 UA 映射为可读接出方', () => {
   assert.equal(normalizeSoftware('curl/8.22.0', 'opencode', 'bridge'), 'curl 脚本');
   assert.equal(normalizeSoftware('node', 'opencode', 'bridge'), 'OpenCode 客户端');
   assert.equal(normalizeSoftware('deepseek-harness/0.2.2-rc.5', 'deepseek-official', 'bridge'), 'DeepSeek Harness');
+  assert.equal(normalizeSoftware('Trae-CN/3.3.0', 'atomcode', 'bridge'), 'TRAE CN');
+  assert.equal(normalizeSoftware('Doubao/1.2', 'volcengine', 'bridge'), '豆包');
+  assert.equal(normalizeSoftware('Lingma/4.0', 'alibaba', 'bridge'), '灵码 Lingma');
+  assert.equal(normalizeSoftware('GeminiCLI/0.5', 'google', 'bridge'), 'Gemini CLI');
+  assert.equal(normalizeSoftware('QoderWork/2.0', 'qoder', 'bridge'), 'QoderWork');
   assert.equal(normalizeSoftware('unknown', '', ''), '未知客户端');
 });
 
@@ -367,6 +375,16 @@ test('v1.3：WorkBuddy 会话 jsonl rawUsage 精确统计 + 幂等', async () =>
   assert.equal(row.model, 'hy4flash-free');
   const r2 = await workbuddyAdapter.collect({ ledger, stateFile, env: { WORKBUDDY_DATA_DIR: dir } });
   assert.equal(r2.inserted, 0, '字节游标 + dedupeKey 幂等');
+
+  // 旧版协议（version 1）游标已推进但解析失败：升级后必须自动失效并重采历史
+  const raw = await fs.readFile(path.join(proj, 's1.jsonl'), 'utf8');
+  const bytes = Buffer.byteLength(raw, 'utf8');
+  await fs.writeFile(stateFile, JSON.stringify({ version: 1, files: { [path.join(proj, 's1.jsonl')]: bytes } }));
+  const r3 = await workbuddyAdapter.collect({ ledger, stateFile, env: { WORKBUDDY_DATA_DIR: dir } });
+  assert.equal(r3.inserted, 0, '旧游标失效重采，但靠 dedupeKey 不重复计数');
+  assert.equal(r3.emitted, 1, '历史行被重新解析出来');
+  const savedState = JSON.parse(await fs.readFile(stateFile, 'utf8')) as { version: number };
+  assert.equal(savedState.version, 2, 'state 升级到 version 2');
   ledger.close();
   await fs.rm(dir, { recursive: true, force: true });
 });
@@ -401,7 +419,7 @@ test('v1.2：Claude Code 适配器（会话 jsonl usage 四字段 + 幂等复采
 });
 
 test('v1.2：5 款专用适配器全部注册，Codex 精确 usage 含缓存与推理', async () => {
-  assert.equal(ADAPTERS.length, 13, '13 款本机实测只读适配器全部注册');
+  assert.equal(ADAPTERS.length, 14, '14 款默认只读适配器注册（qoder 已由诊断升级为精确用量；gcswitch 汇总已移出）');
   assert.deepEqual(ADAPTERS.slice(0, 5).map(a => a.id), ['workbuddy', 'claude', 'codex', 'atomcode', 'qoder']);
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-codex-'));
   const sessions = path.join(dir, 'sessions');
@@ -430,7 +448,7 @@ test('v1.2：5 款专用适配器全部注册，Codex 精确 usage 含缓存与�
   await fs.rm(dir, { recursive: true, force: true });
 });
 
-test('v1.2：AtomCode 估算上下文用量差额 + Qoder 只读诊断不造事件', async () => {
+test('v1.2：AtomCode 估算上下文用量差额（首轮播种不回填历史）', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-atom-'));
   const bill = path.join(dir, 'datalog', 'bill-abc');
   await fs.mkdir(bill, { recursive: true });
@@ -451,15 +469,8 @@ test('v1.2：AtomCode 估算上下文用量差额 + Qoder 只读诊断不造事�
   assert.equal(row.tokens_out, 0, '估算口径不猜输出');
   assert.equal(row.source, 'atomcode');
 
-  const qdir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-qoder-'));
-  await fs.writeFile(path.join(qdir, 'aicoding-usage-equity-notice-state.json'), JSON.stringify({ version: 1, enabled: false }), 'utf8');
-  const qr = await qoderAdapter.collect({ env: { APPDATA: qdir } });
-  assert.equal(qr.ok, true);
-  assert.equal(qr.emitted, 0, 'Qoder 无 token 用量字段，不造事件');
-  assert.equal(ledger.summary(7).calls, 1, 'Qoder 不改变调用统计');
   ledger.close();
   await fs.rm(dir, { recursive: true, force: true });
-  await fs.rm(qdir, { recursive: true, force: true });
 });
 
 test('v1.3：CodeArts / 千问 / MiniMax 通用会话引擎字段映射', async () => {
@@ -507,36 +518,21 @@ test('v1.3：CodeArts / 千问 / MiniMax 通用会话引擎字段映射', async 
   await fs.rm(dir, { recursive: true, force: true });
 });
 
-test('v1.3：GC Switch 日聚合与 cagent 会话汇总适配器', async () => {
+test('v1.3：cagent 会话汇总适配器', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-sqlite-'));
-  const gcFile = path.join(dir, 'cc-switch.db');
   const cgFile = path.join(dir, 'session.db');
   const { default: initSqlJs } = await import('sql.js');
   const SQL = await initSqlJs();
-  const db1 = new SQL.Database();
-  db1.run('CREATE TABLE usage_daily_rollups (date TEXT, app_type TEXT, model TEXT, request_count INTEGER, success_count INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_creation_tokens INTEGER, total_cost_usd REAL, avg_latency_ms REAL)');
-  db1.run('INSERT INTO usage_daily_rollups VALUES (?,?,?,?,?,?,?,?,?,?,?)', [dayOf(0), 'claude', 'claude-sonnet-4', 5, 5, 2000, 300, 100, 20, 0.012, 800]);
-  await fs.writeFile(gcFile, Buffer.from(db1.export()));
-  db1.close();
   const db2 = new SQL.Database();
   db2.run('CREATE TABLE sessions (id TEXT, created_at TEXT, input_tokens INTEGER, output_tokens INTEGER, cost REAL)');
   db2.run('INSERT INTO sessions VALUES (?,?,?,?,?)', ['c-1', now(), 1500, 250, 0.005]);
   await fs.writeFile(cgFile, Buffer.from(db2.export()));
   db2.close();
   const ledger = await Ledger.open();
-  const g1 = await gcswitchAdapter.collect({ ledger, env: { GC_SWITCH_DATA_DIR: dir }, file: gcFile });
   const c1 = await cagentAdapter.collect({ ledger, env: { CAGENT_DATA_DIR: dir }, file: cgFile });
-  assert.equal(g1.inserted, 1);
   assert.equal(c1.inserted, 1);
-  const gcRow = ledger.events({ days: 7 }).find(r => r.source === 'gcswitch');
-  assert.equal(gcRow?.tokens_in, 2000);
-  assert.equal(gcRow?.calls_reported, 5);
-  assert.equal(gcRow?.cost_amount, 0.012);
-  assert.equal(gcRow?.cost_currency, 'USD');
   const cgRow = ledger.events({ days: 7 }).find(r => r.source === 'cagent');
   assert.equal(cgRow?.tokens_out, 250);
-  const g2 = await gcswitchAdapter.collect({ ledger, env: { GC_SWITCH_DATA_DIR: dir }, file: gcFile });
-  assert.equal(g2.inserted, 0, '日聚合幂等');
   ledger.close();
   await fs.rm(dir, { recursive: true, force: true });
 });
@@ -584,4 +580,226 @@ test('v1.4：自定义来源可选适配器模板解析真实协议', async () =
   assert.equal(onlyOne.inserted, 0, '只采指定来源时其余来源不被重复消费');
   ledger.close();
   await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('v2.1：byDay.bySource 多来源同日聚合', async () => {
+  const ledger = await Ledger.open();
+  await ledger.insertEvents([
+    fullEvent({ source: 'workbuddy', software: 'workbuddy', tokensIn: 1000, tokensOut: 100 }) as never,
+    fullEvent({ source: 'codearts', software: 'codearts', tokensIn: 200, tokensOut: 50 }) as never,
+  ]);
+  const s = ledger.summary({ days: 7, breakdownBySource: true });
+  const today = s.byDay.find(d => d.calls === 2);
+  assert.ok(today, '同日两条事件聚合成一个 byDay');
+  assert.equal(today?.bySource?.length, 2);
+  const wb = today?.bySource?.find(x => x.key === 'workbuddy');
+  assert.equal(wb?.tokensIn, 1000);
+  assert.equal(wb?.tokensOut, 100);
+  const plain = ledger.summary({ days: 7 });
+  assert.equal(plain.byDay.find(d => d.calls === 2)?.bySource, undefined, '不开开关不增开销');
+  ledger.close();
+});
+
+test('v2.1：固定席位颜色注册表稳定不重排 + 4 档强度', () => {
+  const first = ensureColorSlots(['workbuddy', 'codearts', 'minimax'], {});
+  assert.equal(first.workbuddy, 1);
+  assert.equal(first.codearts, 2);
+  assert.equal(first.minimax, 3);
+  const later = ensureColorSlots(['codearts', 'workbuddy', 'newagent', 'qwen'], first);
+  assert.equal(later.workbuddy, 1, '重排后 WorkBuddy 仍为槽 1');
+  assert.equal(later.codearts, 2, '重排后 CodeArts 仍为槽 2');
+  assert.equal(later.newagent, 4, '新来源按空闲槽分配');
+  assert.equal(sourceSlot('unknown', later), 9, '超出 8 槽归其他');
+  assert.equal(sourceColorVar('workbuddy', later), 'var(--viz-series-1)');
+  assert.equal(sourceBadge('workbuddy'), 'W');
+  assert.equal(intensityOpacity(10, 10), 1);
+  assert.equal(intensityOpacity(6, 10), 0.85);
+  assert.equal(intensityOpacity(4, 10), 0.7);
+  assert.equal(intensityOpacity(1, 10), 0.5);
+  assert.equal(intensityTextVar(1), 'var(--card-foreground)');
+  assert.equal(intensityTextVar(0.5), 'var(--foreground)');
+});
+
+test('v2.6：ZCode model_usage 精确统计与幂等', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-zcode-'));
+  const { default: initSqlJs } = await import('sql.js');
+  const SQL = await initSqlJs();
+  const db = new SQL.Database();
+  db.run('CREATE TABLE model_usage (id TEXT, session_id TEXT, model_id TEXT, status TEXT, started_at INTEGER, first_token_at INTEGER, completed_at INTEGER, input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER, cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER, raw_usage_json TEXT)');
+  db.run('INSERT INTO model_usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', ['u1', 's1', 'GLM-5.3', 'completed', Date.now(), Date.now(), Date.now(), 33501, 561, 0, 22080, 0, '{}']);
+  await fs.mkdir(path.join(dir, '.zcode', 'cli', 'db'), { recursive: true });
+  await fs.writeFile(path.join(dir, '.zcode', 'cli', 'db', 'db.sqlite'), Buffer.from(db.export()));
+  db.close();
+  const ledger = await Ledger.open();
+  const r1 = await zcodeAdapter.collect({ ledger, env: { HOME: dir } });
+  assert.equal(r1.inserted, 1);
+  const row = ledger.events({ days: 7 }).find(e => e.source === 'zcode');
+  assert.equal(row?.tokens_in, 33501);
+  assert.equal(row?.tokens_out, 561);
+  assert.equal(row?.tokens_cache_read, 22080);
+  assert.equal(row?.model, 'GLM-5.3');
+  const r2 = await zcodeAdapter.collect({ ledger, env: { HOME: dir } });
+  assert.equal(r2.inserted, 0, 'dedupeKey 幂等');
+  ledger.close();
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('v2.4：purgeSource 剔除第三方汇总表历史且不影响真实来源', async () => {
+  const ledger = await Ledger.open();
+  await ledger.insertEvents([
+    fullEvent({ source: 'gcswitch', dedupeKey: 'purge-test-gc' }) as never,
+    fullEvent({ source: 'workbuddy', dedupeKey: 'purge-test-wb' }) as never,
+  ]);
+  assert.equal(ledger.summary({ days: 0 }).calls, 2);
+  assert.equal(await ledger.purgeSource('gcswitch'), 1);
+  assert.equal(ledger.summary({ days: 0 }).calls, 1);
+  assert.equal(ledger.summary({ days: 0 }).bySource[0]?.key, 'workbuddy');
+  ledger.close();
+});
+
+test('v2.6：purgeLegacyZcode 清空旧口径供 model_usage 全量重采', async () => {
+  const ledger = await Ledger.open();
+  await ledger.insertEvents([
+    fullEvent({ source: 'zcode', software: 'zcode' }) as never,
+    fullEvent({ source: 'workbuddy', software: 'workbuddy' }) as never,
+  ]);
+  assert.equal(await ledger.purgeLegacyZcode(), 1);
+  assert.equal(ledger.summary({ days: 0, source: 'zcode' }).calls, 0);
+  assert.equal(ledger.summary({ days: 0, source: 'workbuddy' }).calls, 1);
+  ledger.close();
+});
+
+test('v2.2：统一游标 state 守卫与保守推进（防全适配器游标污染）', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-state-guard-'));
+  const sf = path.join(dir, 'state.json');
+  await fs.writeFile(sf, JSON.stringify({ version: 1, files: { a: 999 } }));
+  const old = await readCursorState(sf);
+  assert.equal(old.version, 2);
+  assert.equal(old.files.a, undefined, '旧 version 1 游标失效');
+  await fs.writeFile(sf, '{bad-json');
+  assert.deepEqual((await readCursorState(sf)).files, {}, '坏 state 安全重采');
+  await writeCursorState(sf, { version: 2, files: { a: 42 } });
+  assert.equal((await readCursorState(sf)).files.a, 42);
+  assert.equal(safeAdvanceOffset(0, 100, 3, 0), 0, '疑似协议不匹配且零产出不推进游标');
+  assert.equal(safeAdvanceOffset(0, 100, 0, 0), 101, '无非 JSON 可疑行可推进');
+  assert.equal(safeAdvanceOffset(0, 100, 3, 1), 101, '有产出时正常推进');
+
+  // 真实引擎验证：旧 version 1 state 指向文件末尾时，新守卫仍重采历史
+  const root = path.join(dir, '.codearts', 'kernel', 'sessions', 'p1');
+  await fs.mkdir(root, { recursive: true });
+  const jsonl = path.join(root, 'history.jsonl');
+  const raw = JSON.stringify({ id: 'ca-guard', timestamp: now(), role: 'assistant',
+    model_ref: { model_id: 'glm-5.3-flash' },
+    token_usage: { prompt_tokens: 700, completion_tokens: 90 } }) + '\n';
+  await fs.writeFile(jsonl, raw);
+  await fs.writeFile(path.join(dir, 'codearts-state.json'),
+    JSON.stringify({ version: 1, files: { [jsonl]: Buffer.byteLength(raw) } }));
+  const ledger = await Ledger.open();
+  const r = await makeSessionAdapter(CODEARTS_SPEC).collect({ ledger, stateFile: path.join(dir, 'codearts-state.json'), env: { HOME: dir } });
+  assert.equal(r.inserted, 1, '旧游标失效后历史行被重采');
+  ledger.close();
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('v2.3：Marvis llm_token_usage 与灵码 Lingma 精确 token_info 适配器', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-ml-'));
+  const { default: initSqlJs } = await import('sql.js');
+  const SQL = await initSqlJs();
+  const marvisDb = new SQL.Database();
+  marvisDb.run('CREATE TABLE llm_token_usage (id INTEGER, usage_date TEXT, conversation_id TEXT, response_id TEXT, model_id TEXT, input_tokens INTEGER, output_tokens INTEGER, thinking_tokens INTEGER, cached_tokens INTEGER, total_tokens INTEGER, created_at TEXT, metadata TEXT)');
+  marvisDb.run('INSERT INTO llm_token_usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', [1, '2026-12-26', 'c1', 'r1', 'hy3', 300, 50, 10, 200, 350, now(), '{}']);
+  await fs.mkdir(path.join(dir, '.marvis', 'database'), { recursive: true });
+  await fs.writeFile(path.join(dir, '.marvis', 'database', 'data.db'), Buffer.from(marvisDb.export()));
+  marvisDb.close();
+  const lingmaDb = new SQL.Database();
+  lingmaDb.run('CREATE TABLE chat_message (id TEXT, session_id TEXT, token_info TEXT, model_info TEXT, gmt_create INTEGER)');
+  lingmaDb.run('INSERT INTO chat_message VALUES (?,?,?,?,?)', ['m1', 's1',
+    JSON.stringify({ prompt_tokens: 1000, completion_tokens: 50, cached_tokens: 400 }),
+    JSON.stringify({ model_key: 'qwen3-coder-plus' }), Date.now()]);
+  await fs.mkdir(path.join(dir, '.lingma', 'cache', 'db'), { recursive: true });
+  await fs.writeFile(path.join(dir, '.lingma', 'cache', 'db', 'local.db'), Buffer.from(lingmaDb.export()));
+  lingmaDb.close();
+
+  const ledger = await Ledger.open();
+  const m = await marvisAdapter.collect({ ledger, env: { HOME: dir } });
+  assert.equal(m.inserted, 1, 'llm_token_usage 精确入账');
+  const mRow = ledger.events({ days: 7 }).find(e => e.source === 'marvis');
+  assert.equal(mRow?.tokens_in, 300);
+  assert.equal(mRow?.tokens_out, 50);
+  assert.equal(mRow?.tokens_cache_read, 200);
+  const l = await lingmaAdapter.collect({ ledger, env: { HOME: dir } });
+  assert.equal(l.inserted, 1);
+  const lRow = ledger.events({ days: 7 }).find(e => e.source === 'lingma');
+  assert.equal(lRow?.tokens_in, 1000);
+  assert.equal(lRow?.tokens_out, 50);
+  assert.equal(lRow?.tokens_cache_read, 400);
+  assert.equal(lRow?.model, 'qwen3-coder-plus');
+  ledger.close();
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('v2.7：Qoder chat_message.token_info 精确用量与幂等', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-qoder-'));
+  const { default: initSqlJs } = await import('sql.js');
+  const SQL = await initSqlJs();
+  const db = new SQL.Database();
+  db.run('CREATE TABLE chat_message (id TEXT, session_id TEXT, token_info TEXT, model_info TEXT, gmt_create INTEGER)');
+  db.run('INSERT INTO chat_message VALUES (?,?,?,?,?)', ['q1', 's1',
+    JSON.stringify({ prompt_tokens: 11670, completion_tokens: 115, cached_tokens: 11008 }),
+    JSON.stringify({ model_key: 'qoder-auto' }), Date.now()]);
+  await fs.mkdir(path.join(dir, '.qoder', 'shared_client', 'cache', 'db'), { recursive: true });
+  await fs.writeFile(path.join(dir, '.qoder', 'shared_client', 'cache', 'db', 'local.db'), Buffer.from(db.export()));
+  db.close();
+  const ledger = await Ledger.open();
+  const r1 = await qoderUsageAdapter.collect({ ledger, env: { HOME: dir } });
+  assert.equal(r1.inserted, 1);
+  const row = ledger.events({ days: 7 }).find(e => e.source === 'qoder');
+  assert.equal(row?.tokens_in, 11670);
+  assert.equal(row?.tokens_out, 115);
+  assert.equal(row?.tokens_cache_read, 11008);
+  assert.equal((await qoderUsageAdapter.collect({ ledger, env: { HOME: dir } })).inserted, 0, '幂等');
+  ledger.close();
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('v2.8：跨机器路径解析支持 MOLENS_HOME / MOLENS_APPDATA 覆盖', async () => {
+  const { homeOf, appDataOf } = await import('../src/core/sources/env-paths.ts');
+  const fakeHome = path.join(os.tmpdir(), 'other-laptop-user');
+  assert.equal(homeOf({ MOLENS_HOME: fakeHome }), fakeHome);
+  assert.equal(appDataOf({ MOLENS_HOME: fakeHome, MOLENS_APPDATA: path.join(fakeHome, 'Roaming') }),
+    path.join(fakeHome, 'Roaming'));
+  assert.equal(appDataOf({ MOLENS_HOME: fakeHome }), path.join(fakeHome, 'AppData', 'Roaming'));
+  // Windows 下 USERPROFILE 优先于 Git Bash 的 HOME，避免指错用户目录
+  if (process.platform === 'win32') {
+    assert.equal(homeOf({ USERPROFILE: fakeHome, HOME: '/c/Users/wrong' }), fakeHome);
+  }
+  // 以覆盖后的 HOME 定位适配器文件，不依赖本机用户目录
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-portable-'));
+  await fs.mkdir(path.join(dir, '.zcode', 'cli', 'db'), { recursive: true });
+  const { default: initSqlJs } = await import('sql.js');
+  const SQL = await initSqlJs();
+  const db = new SQL.Database();
+  db.run('CREATE TABLE model_usage (id TEXT, session_id TEXT, model_id TEXT, status TEXT, started_at INTEGER, first_token_at INTEGER, completed_at INTEGER, input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER, cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER, raw_usage_json TEXT)');
+  db.run('INSERT INTO model_usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', ['p1', 's1', 'GLM-5.4', 'completed', Date.now(), Date.now(), Date.now(), 500, 20, 0, 100, 0, '{}']);
+  await fs.writeFile(path.join(dir, '.zcode', 'cli', 'db', 'db.sqlite'), Buffer.from(db.export()));
+  db.close();
+  const env = { MOLENS_HOME: dir };
+  assert.equal(await zcodeAdapter.locate(env), path.join(dir, '.zcode', 'cli', 'db', 'db.sqlite'));
+  const ledger = await Ledger.open();
+  const r = await zcodeAdapter.collect({ ledger, env });
+  assert.equal(r.inserted, 1, '换机覆盖 HOME 后正常采集');
+  ledger.close();
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('v2.9：自定义 hex 颜色与固定槽位共存', async () => {
+  const { sourceColorVar, resolveColorHex, ensureColorSlots } = await import('../src/core/source-colors.ts');
+  const slots = { workbuddy: 1, 'custom-123': '#12AB34' };
+  assert.equal(sourceColorVar('workbuddy', slots), 'var(--viz-series-1)');
+  assert.equal(sourceColorVar('custom-123', slots), '#12AB34');
+  assert.equal(resolveColorHex('custom-123', slots), '#12AB34');
+  assert.equal(resolveColorHex('workbuddy', slots, false), '#2E7D6B');
+  assert.equal(resolveColorHex('workbuddy', slots, true), '#4FB3A0');
+  assert.equal(ensureColorSlots(['codearts', 'custom-123'], slots).codearts, 2, '自定义 hex 不占固定槽位');
+  assert.equal(ensureColorSlots(['codearts', 'custom-123'], slots)['custom-123'], '#12AB34', 'ensureColorSlots 保留自定义 hex 不被抹回槽位');
 });
