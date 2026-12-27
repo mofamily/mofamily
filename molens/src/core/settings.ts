@@ -36,6 +36,25 @@ export interface MolensSettings {
   sourceSort: 'calls' | 'name';
   /** 左侧来源栏宽度（px，140~280，可拖动）。 */
   sourceRailWidth: number;
+  /**
+   * 关闭窗口的行为（墨桥踩坑手册 E-07 的家族实现）：
+   * tray=最小化到托盘，后台继续自动采集（墨镜是常驻记账型，默认这个）；
+   * quit=关窗即退出软件（托盘图标缺失时自动降级为退出，避免"窗口没了、进程还在、用户找不到"）。
+   */
+  closeBehavior: 'tray' | 'quit';
+  /** 界面字号缩放（0.85~1.35，默认 1，对应整软件字号/间距）。 */
+  uiScale: number;
+  /** health 降级阈值（成功率低于此值标 degraded，默认 0.9）。 */
+  healthDegradedThreshold: number;
+  /**
+   * 是否在账本里保留**原始负载**（源文件那一行原文，截断 16KB）。
+   * 默认 true：**明细以墨镜自己的库为准**——原始行留在这里，用户随时能看、能溯源，不用回源文件现查。
+   * 代价：原始负载占账本大头（实测 189.6MB / 271.2MB），且每次入账都要全量重写整个库
+   * ⇒ 想省空间时可在「设置 → 关于 → 账本管理」里一次性瘦身（先备份账本）。
+   */
+  keepRawPayload: boolean;
+  /** 首启引导是否已完成（跑过一次首启引导：回填历史说明 + 一键导入内置价目表）。 */
+  onboarded: boolean;
 }
 
 export function clampPricingMode(value: unknown): MolensSettings['defaultPricingMode'] {
@@ -58,8 +77,25 @@ export function clampIngestInterval(value: unknown): MolensSettings['ingestInter
   return value === 60 || value === 300 ? value : 15;
 }
 
+/** 关闭行为只认两个值，其余一律按默认（最小化到托盘）。 */
+export function clampCloseBehavior(value: unknown): MolensSettings['closeBehavior'] {
+  return value === 'quit' ? 'quit' : 'tray';
+}
+
+function clampHealthThreshold(value: unknown): number {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0 || n > 1) return 0.9;
+  return Math.round(n * 100) / 100;
+}
+
 function clampRailWidth(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? Math.min(280, Math.max(140, Math.round(value))) : 158;
+}
+
+export function clampUiScale(value: unknown): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 1;
+  return Math.min(1.35, Math.max(0.85, Math.round(n * 100) / 100));
 }
 
 function normalizeColorSlots(value: unknown): Record<string, number | string> {
@@ -87,7 +123,10 @@ export function defaultSettings(): MolensSettings {
     retentionDays: RETENTION_DEFAULT, defaultPricingMode: 'builtin', sourceNavLayout: 'left',
     priceUnit: 'per1K', timePrecision: 'day', followCurrentTime: false, ingestIntervalSec: 15, showLatency: true,
     colorSlots: {}, calendarFollowWindow: false, calendarIntensityMetric: 'tokens',
-    sourceSort: 'calls', sourceRailWidth: 158,
+    sourceSort: 'calls', sourceRailWidth: 158, closeBehavior: 'tray',
+    uiScale: 1,
+    healthDegradedThreshold: 0.9,
+    keepRawPayload: true, onboarded: false,
   };
 }
 
@@ -112,6 +151,11 @@ export async function loadSettings(dataDir: string): Promise<MolensSettings> {
         ? parsed.calendarIntensityMetric : 'tokens',
       sourceSort: parsed.sourceSort === 'name' ? 'name' : 'calls',
       sourceRailWidth: clampRailWidth(parsed.sourceRailWidth),
+      closeBehavior: clampCloseBehavior(parsed.closeBehavior),
+      uiScale: clampUiScale(parsed.uiScale),
+      healthDegradedThreshold: clampHealthThreshold(parsed.healthDegradedThreshold),
+      keepRawPayload: parsed.keepRawPayload === true,
+      onboarded: parsed.onboarded === true,
     };
   } catch {
     return defaultSettings();
@@ -134,6 +178,11 @@ export async function saveSettings(dataDir: string, settings: MolensSettings): P
       ? settings.calendarIntensityMetric : 'tokens',
     sourceSort: settings.sourceSort === 'name' ? 'name' : 'calls',
     sourceRailWidth: clampRailWidth(settings.sourceRailWidth),
+    closeBehavior: clampCloseBehavior(settings.closeBehavior),
+    uiScale: clampUiScale(settings.uiScale),
+    healthDegradedThreshold: clampHealthThreshold(settings.healthDegradedThreshold),
+    keepRawPayload: settings.keepRawPayload === true,
+    onboarded: settings.onboarded === true,
   };
   await atomicWrite(settingsFileOf(dataDir), JSON.stringify(normalized, null, 2));
   return normalized;

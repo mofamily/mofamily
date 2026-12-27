@@ -1,7 +1,7 @@
 // 发起方软件归一化（2026-12-26 扩展）：上游 software 常为 HTTP User-Agent 原值
 // （node / undici / curl/8.22.0 / WorkBuddy/5.11.3 ...），直接当「接出方」展示不可读。
 // 归一化只作用于展示与分组，原始 UA 永远保留在 raw_payload，不改写账本。
-// 覆盖本机 39 个候选 agent 的常见 UA 特征，使经墨桥 L1 转发的请求按真实软件名进入「接出方」榜单。
+// 覆盖本机 38 个候选 agent 的常见 UA 特征，使经墨桥 L1 转发的请求按真实软件名进入「接出方」榜单。
 
 const UA_PATTERNS: Array<[RegExp, string]> = [
   [/WorkBuddy/i, 'WorkBuddy'],
@@ -13,7 +13,8 @@ const UA_PATTERNS: Array<[RegExp, string]> = [
   [/Cursor/i, 'Cursor'],
   [/Trae/i, 'TRAE CN'],
   [/Doubao|豆包/i, '豆包'],
-  [/CodeBuddy|CodeArts/i, 'CodeArts / CodeBuddy'],
+  [/CodeArts/i, 'CodeArts'],
+  [/CodeBuddy/i, 'CodeBuddy'],
   [/Lingma|通义灵码/i, '灵码 Lingma'],
   [/JoyCode|joycoder/i, 'JoyCode'],
   [/Gemini/i, 'Gemini CLI'],

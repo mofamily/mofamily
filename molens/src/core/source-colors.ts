@@ -12,13 +12,13 @@ export const SLOT_COLOR_NAMES = ['墨青', '湖蓝', '陶橙', '紫罗兰', '玫
 export const SOURCE_BADGES: Record<string, string> = {
   workbuddy: 'W', codearts: 'A', minimax: 'M', qwen: 'Q',
   lingxi: 'L', claude: 'C', atomcode: 'T', codex: 'X', mofang: 'F',
-  dsh: 'D', bridge: 'B', cagent: 'E', zcode: 'Z', autoclaw: 'U', qoder: 'R',
+  dsh: 'D', bridge: 'B', cagent: 'E', zcode: 'Z', autoclaw: 'U', qoder: 'R', 'qoder-cn': 'N',
 };
 
 /** 首次自动分配顺序（按本机实测占比排序），之后由注册表固化，永不自动重排。 */
 export const DEFAULT_SLOT_ORDER = [
   'workbuddy', 'codearts', 'minimax', 'qwen', 'lingxi', 'claude', 'atomcode', 'codex',
-  'codex', 'mofang', 'dsh', 'bridge', 'cagent', 'zcode', 'autoclaw', 'qoder',
+  'codex', 'mofang', 'dsh', 'bridge', 'cagent', 'zcode', 'autoclaw', 'qoder', 'qoder-cn',
 ];
 
 export function sourceBadge(id: string): string {
