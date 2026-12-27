@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" width="1200" height="760" role="img" font-family="Microsoft YaHei, PingFang SC, sans-serif">
+<title>墨镜计量与计费策略模式图</title>
+<desc>以策略模式解耦计量口径与计费实现，支持 reported、本地费率表、积分规则与未来扩展，输出带 basis 标注并联动墨枢</desc>
+<defs>
+  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#0f7b8a"/></marker>
+  <style>
+    .h{font-size:15px;font-weight:600;fill:#16222c}.t{font-size:13px;fill:#23303c}.s{font-size:11px;fill:#6b7a88}
+    .blue{font-size:11px;font-weight:600;fill:#0f7b8a}.box{fill:#fff;stroke:#d7e2e8;stroke-width:1;rx:10}
+    .layer{fill:#f2f7f9;stroke:#b9d4db;stroke-width:1;rx:8}.hi{fill:#e6f4f6;stroke:#0f7b8a;stroke-width:1.5;rx:8}
+    .line{stroke:#0f7b8a;stroke-width:1.6;fill:none;marker-end:url(#a)}
+  </style>
+</defs>
+<rect width="1200" height="760" fill="#f6f9fb"/>
+<rect width="1200" height="52" fill="#16222c"/>
+<text x="24" y="33" fill="#eaf4f6" font-size="16" font-weight="600">墨镜 MoLens · 计量与计费策略模式</text>
+<text x="330" y="32" fill="#9fb6c1" font-size="12">费用 / 积分 / 未来口径统一走策略，按软件与模型选择不同计算方式</text>
+<text x="1176" y="32" fill="#9fb6c1" font-size="12" text-anchor="end">v1.0 · 2026-12-24</text>
+
+<text x="24" y="82" class="h">输入（全部本地）</text>
+<rect x="24" y="98" width="260" height="110" class="box"/>
+<text x="40" y="124" class="t">调用事件 events</text>
+<text x="40" y="148" class="s">tokensIn / Out / cache / reasoning</text>
+<text x="40" y="170" class="s">software / source / upstream / model</text>
+<text x="40" y="192" class="s">cost_amount（上游原值可空）</text>
+
+<rect x="24" y="222" width="260" height="110" class="layer"/>
+<text x="40" y="248" class="t">本地费率表 pricing.json</text>
+<text x="40" y="272" class="s">按 upstream + model + 生效期</text>
+<text x="40" y="294" class="s">输入/输出/缓存读/缓存写/推理单价</text>
+<text x="40" y="316" class="s">禁联网调价 · 可按软件覆盖</text>
+
+<rect x="24" y="346" width="260" height="100" class="layer"/>
+<text x="40" y="372" class="t">积分规则与余额</text>
+<text x="40" y="396" class="s">每模型积分换算规则</text>
+<text x="40" y="418" class="s">credit_snapshots 余额快照</text>
+
+<path class="line" d="M284 153 L338 153"/>
+<path class="line" d="M284 277 L338 277"/>
+<path class="line" d="M284 396 L338 396"/>
+
+<rect x="342" y="98" width="276" height="348" class="hi"/>
+<text x="360" y="126" class="blue">策略选择器（可配置覆盖）</text>
+<text x="360" y="152" class="t">key = (source, software,</text>
+<text x="360" y="172" class="t">       upstream, model)</text>
+<line x1="360" y1="188" x2="600" y2="188" stroke="#9fc8d0"/>
+<text x="360" y="214" class="blue">MetricStrategy · 算什么</text>
+<text x="360" y="238" class="s">tokens（默认）/ cost / points / calls / custom</text>
+<line x1="360" y1="254" x2="600" y2="254" stroke="#9fc8d0"/>
+<text x="360" y="280" class="blue">PricingStrategy · 怎么算</text>
+<text x="360" y="304" class="s">① ReportedPricing  上游原值（最高优先）</text>
+<text x="360" y="326" class="s">② TablePricing     本地费率表计算</text>
+<text x="360" y="348" class="s">③ PointsRulePricing 积分规则换算</text>
+<text x="360" y="370" class="s">④ EstimatedPricing 价目+token 齐全才估算</text>
+<text x="360" y="392" class="s">⑤ NonePricing      无价目 → null + 缺价目计数</text>
+<text x="360" y="422" class="t">新增计算方式 = 加一个策略 + 一行配置</text>
+
+<path class="line" d="M618 272 L664 272"/>
+
+<rect x="668" y="98" width="508" height="180" class="box"/>
+<text x="686" y="126" class="h">输出：带口径标注（basis）的计量结果</text>
+<line x1="686" y1="140" x2="1158" y2="140" stroke="#d7e2e8"/>
+<rect x="686" y="154" width="142" height="44" class="hi"/><text x="700" y="174" class="blue">reported</text><text x="700" y="190" class="s">DSH 真实 cost</text>
+<rect x="838" y="154" width="142" height="44" class="layer"/><text x="852" y="174" class="blue">priced</text><text x="852" y="190" class="s">本地费率表计算</text>
+<rect x="990" y="154" width="166" height="44" class="layer"/><text x="1004" y="174" class="blue">estimated</text><text x="1004" y="190" class="s">推算，界面明确标注</text>
+<text x="686" y="234" class="s">每条金额带 price_version；缺失一律 null，绝不把估算伪装成实付，也不显示 $0</text>
+<text x="686" y="258" class="s">同一事件可同时产出 tokens / cost / points 多口径，互不覆盖</text>
+
+<rect x="668" y="294" width="508" height="152" class="layer"/>
+<text x="686" y="322" class="h">两本账分离（不互相污染）</text>
+<text x="686" y="348" class="t">events：调用事实 + cost_amount / cost_basis</text>
+<text x="686" y="372" class="s">用于成功率、延迟、Token 与费用统计</text>
+<text x="686" y="400" class="t">credit_snapshots / credit_events：余额状态与积分变动</text>
+<text x="686" y="424" class="s">账户余额不是调用事件，不进 events 统计</text>
+
+<path class="line" d="M922 446 L922 486"/>
+<rect x="668" y="490" width="508" height="118" class="box"/>
+<text x="686" y="518" class="h">与墨枢联动（积分感知派发的真实数据源）</text>
+<text x="686" y="544" class="s">/ledger/credits + /ledger/health 扩展（余额趋势 + 近 24h 消耗速率）</text>
+<text x="686" y="568" class="s">mohub quota.ts：手动三档 → 真实余额与速率自动推导 plenty/normal/tight</text>
+<text x="686" y="592" class="s">可关闭自动推导、可手动强制覆盖；重活遇 tight 拦截策略不变</text>
+
+<rect x="24" y="486" width="594" height="122" class="layer"/>
+<text x="40" y="512" class="blue">pricing.json 配置示例（本地，按生效期）</text>
+<text x="40" y="538" class="mono" font-family="Consolas" font-size="11">{"upstream":"TokenHub","model":"hy4-flash",</text>
+<text x="40" y="558" class="mono" font-family="Consolas" font-size="11"> "effectiveFrom":"2026-12-01","currency":"CNY",</text>
+<text x="40" y="578" class="mono" font-family="Consolas" font-size="11"> "inputPer1K":0.002,"outputPer1K":0.006,"cacheReadPer1K":0.0005}</text>
+
+<text x="24" y="730" class="s">红线：本地配置不联网调价 · 缺字段记 null 不猜数 · 历史数据不回填假成本/假积分 · 老端点契约兼容</text>
+</svg>
