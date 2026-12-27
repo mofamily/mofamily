@@ -101,6 +101,18 @@ export const BUILTIN_SOURCES: SourceDescriptor[] = [
     note: '专用只读适配器已实现（chat_message.token_info 精确 prompt/completion/cached_tokens）',
   },
   {
+    id: 'qoder-cn', label: 'Qoder CN', kind: 'adapter', granularity: 'single',
+    capabilities: ['cacheTokens', 'sessionId', 'backfill'],
+    readOnly: true, enabled: false, adapterImplemented: true, paths: ['~/.qoder-cn/projects/**/*.jsonl'],
+    note: '专用只读适配器已实现（会话 jsonl message.usage：input/output/cache_read/cache_creation）；已排除同目录下的 QoderWork CN 会话',
+  },
+  {
+    id: 'qoderwork-cn', label: 'QoderWork CN', kind: 'adapter', granularity: 'single',
+    capabilities: [], readOnly: true, enabled: false, adapterImplemented: false,
+    paths: ['~/.qoder-cn/projects/*qoderworkcn-workspace*/*.jsonl'],
+    note: '会话只有积分（usage.credits）、四项 token 全为 0；按 token-first 暂不采集，单列来源避免混入 Qoder CN',
+  },
+  {
     id: 'codearts', label: 'CodeArts', kind: 'adapter', granularity: 'single',
     capabilities: ['reasoningTokens', 'cacheTokens', 'backfill'],
     readOnly: true, enabled: false, adapterImplemented: true, paths: ['~/.codearts/kernel/sessions/*/*/history.jsonl'],
@@ -170,8 +182,8 @@ export const CANDIDATE_PATTERNS: CandidatePattern[] = [
   { id: 'mofang', label: '墨坊 MoForge', dirs: ['.moforge', '.ai-coding-tool'], files: ['sessions.db'] },
   { id: 'dsh', label: 'DSH', dirs: ['.dsh'], files: ['dsh-usage/usage-ledger.json', 'storages/cost-meter/ledger.json'] },
   { id: 'workbuddy', label: 'WorkBuddy', dirs: ['.workbuddy', 'WorkBuddy'], files: ['projects/*/*.jsonl（rawUsage 精确统计）'] },
-  { id: 'qoder', label: 'Qoder', dirs: ['.qoder', '.qoder-cn', '.qoder-cli', 'Qoder', 'Qoder CN'], files: ['state/nes_rate_limit.json', 'logs/qodercli.log（无 token 用量）'] },
-  { id: 'qoderwork', label: 'QoderWork', dirs: ['.qoderwork', '.qoderworkcn'] },
+  { id: 'qoder', label: 'Qoder', dirs: ['.qoder', '.qoder-cli', 'Qoder'], files: ['shared_client/cache/db/local.db（chat_message.token_info）'] },
+  { id: 'qoder-cn', label: 'Qoder CN', dirs: ['.qoder-cn', 'Qoder CN'], files: ['projects/*/*.jsonl（message.usage）'] },
   { id: 'trae', label: 'TRAE CN', dirs: ['.trae-cn', '.trae', 'Trae CN'] },
   { id: 'chatbox', label: 'Chatbox', dirs: ['xyz.chatboxapp.app'] },
   { id: 'ollama', label: 'Ollama', dirs: ['.ollama', 'Ollama'], files: ['(本地模型服务，非用量账本)'] },
@@ -263,14 +275,14 @@ export async function discoverLocalSources(extraRoots: string[] = []): Promise<A
 /** 汇总内置 + 自定义 + 已启用候选的来源视图。 */
 /** 实测无 token 用量账本的目录（只读探测过，不臆造映射、不造事件）。 */
 const NO_USAGE_IDS = new Set([
-  'trae', 'ollama', 'doubao', 'qoderwork', 'lingma-ide', 'joycode', 'gemini', 'iflow',
+  'trae', 'ollama', 'doubao', 'lingma-ide', 'joycode', 'gemini', 'iflow',
   'chatbox', 'anythingllm', 'codebuddy', 'copilot', 'agents', 'air', 'qmind', 'workbuddy-ai',
 ]);
 
 /** 用量口径单一真源：驱动「用量状态」列。 */
 const USAGE_KIND: Record<string, 'exact' | 'estimated' | 'none'> = {
   bridge: 'exact', mofang: 'estimated', dsh: 'exact', workbuddy: 'exact', claude: 'exact',
-  codex: 'exact', atomcode: 'estimated', qoder: 'exact', codearts: 'exact', qwen: 'exact',
+  codex: 'exact', atomcode: 'estimated', qoder: 'exact', 'qoder-cn': 'exact', codearts: 'exact', qwen: 'exact',
   zcode: 'exact', minimax: 'exact', lingxi: 'exact', autoclaw: 'exact',
   cagent: 'exact', marvis: 'exact', lingma: 'exact',
 };

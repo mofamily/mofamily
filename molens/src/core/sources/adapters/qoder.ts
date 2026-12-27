@@ -7,7 +7,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { SourceAdapter, AdapterResult } from './types.ts';
+import type { SourceAdapter, AdapterReadResult } from './types.ts';
 
 export function locateQoderState(env: NodeJS.ProcessEnv = process.env, home: string = os.homedir()): string {
   return path.join(env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'Qoder', 'User', 'aicoding-usage-equity-notice-state.json');
@@ -22,7 +22,7 @@ export const qoderAdapter: SourceAdapter = {
     const file = locateQoderState(env);
     return (await fs.stat(file).catch(() => null))?.isFile() ? file : null;
   },
-  async collect({ env = process.env }): Promise<AdapterResult> {
+  async read({ env = process.env }): Promise<AdapterReadResult> {
     const appData = env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
     const candidates = [
       locateQoderState(env),
@@ -34,6 +34,6 @@ export const qoderAdapter: SourceAdapter = {
       if ((await fs.stat(c).catch(() => null))) found++;
     }
     // 只读诊断：不产生 CallEvent，不把代码行或限流计数伪装成 token。
-    return { ok: true, emitted: 0, inserted: 0, duplicates: 0, rows: found };
+    return { ok: true, emitted: 0, rows: found, events: [], state: null };
   },
 };
