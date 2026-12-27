@@ -44,9 +44,9 @@ function asDay(value: string | null): string | undefined {
 }
 
 /** 路由：GET only；query 解析在 handler 内做。返回 payload 交信封包装。 */
-function route(ledger: Ledger, pathname: string, query: URLSearchParams): Record<string, unknown> {
+function route(ledger: Ledger, pathname: string, query: URLSearchParams, healthThreshold = 0.9): Record<string, unknown> {
   if (pathname === '/ledger/health') {
-    return ledger.health(clampInt(query.get('windowHours'), 24, 1, 24 * 365)) as unknown as Record<string, unknown>;
+    return ledger.health(clampInt(query.get('windowHours'), 24, 1, 24 * 365), healthThreshold) as unknown as Record<string, unknown>;
   }
   if (pathname === '/ledger/summary') {
     const opts: SummaryOptions = {
@@ -72,7 +72,7 @@ function route(ledger: Ledger, pathname: string, query: URLSearchParams): Record
  * 端点服务器。返回实际监听端口（port 传 0 时为系统分配，测试用）。
  * 路由抛 FamilyError → 对应 HTTP status + 稳定 code；未知异常 → 500 兜底，不泄露栈。
  */
-export function startLedgerEndpoints(opts: { ledger: Ledger; port: number; portEnd?: number; token: string }): Promise<EndpointHandle> {
+export function startLedgerEndpoints(opts: { ledger: Ledger; port: number; portEnd?: number; token: string; healthThreshold?: number }): Promise<EndpointHandle> {
   const listen = (port: number): Promise<EndpointHandle> => {
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -82,7 +82,7 @@ export function startLedgerEndpoints(opts: { ledger: Ledger; port: number; portE
       if (!token || !tokenEquals(token, opts.token)) {
         throw new FamilyError('令牌缺失或不匹配', 401, 'unauthorized');
       }
-      const payload = route(opts.ledger, url.pathname, url.searchParams);
+      const payload = route(opts.ledger, url.pathname, url.searchParams, opts.healthThreshold);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(envelope(payload)));
     } catch (error) {
