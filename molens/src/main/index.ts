@@ -1,10 +1,8 @@
 // 墨镜 MoLens 主进程：窗口 + IPC + 自动采集 + 账本端点 + registry 互见。
 // 采集/账本在 main 进程内跑（家族决定：不 fork service——账本是轻量旁路，多一层进程只会多一处故障面）。
 
-import { app, BrowserWindow, ipcMain, nativeTheme, dialog } from 'electron';
+import { app, BrowserWindow, ipcMain, nativeTheme } from 'electron';
 import fs from 'node:fs/promises';
-import fsSync from 'node:fs';
-import readline from 'node:readline';
 import path from 'node:path';
 import { defineCapability, register, heartbeat, unregister, productDir, atomicWrite } from '@mofamily/kernel';
 import { Ledger } from '../core/ledger.ts';
@@ -17,20 +15,16 @@ import { writeCursorState } from '../core/sources/adapters/state.ts';
 import type { CallEvent } from '@mofamily/kernel';
 import { homeOf, appDataOf } from '../core/sources/env-paths.ts';
 import { loadSettings, saveSettings, clampRetentionDays, clampPricingMode, clampSourceNavLayout, clampPriceUnit, clampTimePrecision, clampIngestInterval, clampCloseBehavior, clampUiScale, RETENTION_DEFAULT, RETENTION_MIN, RETENTION_MAX } from '../core/settings.ts';
-import { findDefaultRule, type PriceRule } from '../core/pricing.ts';
-import { mergePricing, defaultPricingDoc } from '../core/default-pricing.ts';
-import { validateTemplate, exportTemplate, previewImport, type ImportStrategy, type PricingTemplateV1 } from '../core/pricing-template.ts';
+import { mergePricing } from '../core/default-pricing.ts';
 import { pruneEvents, pruneInboundFiles, planInboundCleanup, cleanupCutoff, type CleanupResult } from '../core/cleanup.ts';
 import { startLedgerEndpoints, ensureToken, type EndpointHandle } from '../core/endpoints.ts';
-import type { EventFilter, SummaryOptions, CreditSnapshotInput, CreditEventInput } from '../core/ledger.ts';
-import { loadPricing, savePricing, type PricingDoc } from '../core/pricing.ts';
+import { registerPricingIpc } from './pricing-ipc.ts';
+import { registerLedgerTransferIpc } from './ledger-transfer.ts';
+import { registerCreditsIpc } from './credits-ipc.ts';
+import { clampDays, sanitizeEventFilter, sanitizeSummaryOptions } from '../core/query-filter.ts';
+import { loadPricing, type PricingDoc } from '../core/pricing.ts';
 import { loadSourceDoc, saveSourceDoc, discoverLocalSources, discoverLocalSourcesDetailed, listSources, type SourceDoc } from '../core/sources/registry.ts';
 import { loadNotifications, saveNotifications, upsertNotification, markRead, unreadCount, type AppNotification, type NotificationKind, type NotificationLevel } from '../core/notifications.ts';
-import {
-  EXPORT_SCHEMA, toExportEventRow, toExportCreditSnapshot, toExportCreditEvent,
-  eventFromExportRow, exportedEventIsConsistent, parseExportRecord, parseExportManifest,
-  type ExportManifest,
-} from '../core/ledger-portability.ts';
 import { createTray, windowIconPath, type AppTray } from './tray.ts';
 
 const PORT = 31330; // 统一规范号段：墨镜 31330，占用时顺序探测至 31349
@@ -80,6 +74,10 @@ const migrations: Array<[string, () => Promise<number>]> = [
   // 上游把同一行更新了（请求 running→completed、token 补齐）时走 upsert 更新而不是新插一行。
   // 旧行的主键是内容 hash ⇒ 与新的稳定主键不同会重复 ⇒ 这里先清一次，下轮按新主键重采（幂等）。
   ['sqlite-stablekey-purged.json', () => ledger.purgeSources(['cagent', 'zcode', 'marvis', 'qoder', 'lingma'])],
+  // 2026-12-28：商汤小浣熊从「WPS 灵犀 / 小浣熊」这一行里拆出来，独立成来源 xiaohuanxiong
+  // （新适配器读现役目录 agent/sessions/<hash>/session.jsonl，主键用稳定行键）。
+  // 旧的「lingxi + 小浣熊行」主键与新主键不同 ⇒ 同一次调用会被算两遍 ⇒ 这里先删旧行（源文件还在，下轮重采）。
+  ['lingxi-raccoon-purged.json', () => ledger.purgeLingxiRaccoonRows()],
 ];
 for (const [flagName, run] of migrations) {
   const flag = path.join(dataDir, flagName);
@@ -474,174 +472,20 @@ ipcMain.handle('molens:cleanup', async () => {
 
 // ── 查询 ────────────────────────────────────────────────────────────
 
-function clampDays(input: unknown, fallback = 7, min = 1): number {
-  return typeof input === 'number' && Number.isFinite(input) ? Math.min(Math.max(Math.round(input), min), 3650) : fallback;
-}
-
-function asDay(input: unknown): string | undefined {
-  return typeof input === 'string'
-    && (/^\d{4}-\d{2}-\d{2}$/.test(input) || /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(input))
-    && !Number.isNaN(new Date(input).getTime())
-    ? input : undefined;
-}
-
-function sanitizeFilter(input: Record<string, unknown>): EventFilter {
-  return {
-    days: clampDays(input.days, 7, 0),
-    from: asDay(input.from),
-    to: asDay(input.to),
-    upstream: typeof input.upstream === 'string' && input.upstream.trim() ? input.upstream.trim() : undefined,
-    software: typeof input.software === 'string' && input.software.trim() ? input.software.trim() : undefined,
-    model: typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined,
-    source: typeof input.source === 'string' && input.source.trim() ? input.source.trim() : undefined,
-    status: input.status === 'ok' || input.status === 'failed' ? input.status : 'all',
-    limit: typeof input.limit === 'number' && Number.isFinite(input.limit)
-      ? Math.min(100000, Math.max(0, Math.round(input.limit))) : 200,
-  };
-}
-
-ipcMain.handle('molens:summary', async (_event, options: unknown) => {
-  const opts: SummaryOptions = typeof options === 'number'
-    ? { days: clampDays(options, 7, 0) }
-    : options && typeof options === 'object'
-      ? { ...sanitizeFilter(options as Record<string, unknown>),
-        fillDays: (options as Record<string, unknown>).fillDays !== false,
-        breakdownBySource: (options as Record<string, unknown>).breakdownBySource === true }
-      : { days: 7 };
-  return ledger.summary(opts);
-});
+ipcMain.handle('molens:summary', async (_event, options: unknown) => ledger.summary(sanitizeSummaryOptions(options)));
 
 ipcMain.handle('molens:events', async (_event, filter: unknown) => {
   const input = (filter && typeof filter === 'object' ? filter : {}) as Record<string, unknown>;
-  return ledger.events(sanitizeFilter(input));
+  return ledger.events(sanitizeEventFilter(input));
 });
 
-ipcMain.handle('molens:pricing-get', async () => pricing);
-ipcMain.handle('molens:pricing-save', async (_event, doc: unknown) => {
-  const input = (doc && typeof doc === 'object' ? doc : {}) as Partial<PricingDoc>;
-  pricing = await savePricing(dataDir, { version: input.version ?? (pricing.version + 1), rules: input.rules ?? [] });
-  ledger.setPricing(mergePricing(pricing, settings.defaultPricingMode));
-  void pushNotification({
-    kind: 'pricing', level: 'success', title: '费率表已保存',
-    detail: `共 ${pricing.rules.length} 条规则（版本 v${pricing.version}）`,
-  });
-  return pricing;
-});
-
-/** 一键初始化向导：从已采集账本生成费率草稿（不直接写库，由用户确认后调用 pricing-save）。 */
-ipcMain.handle('molens:pricing-init', async () => {
-  const rows = ledger.events({ days: 0, limit: 1000 });
-  const seen = new Map<string, { upstream: string; model: string; calls: number; tokens: number; cost: number; suggested: PriceRule | null }>();
-  const defaults = defaultPricingDoc();
-  for (const row of rows) {
-    const key = `${row.upstream}::${row.model}`;
-    const prev = seen.get(key);
-    const tokens = (row.tokens_in ?? 0) + (row.tokens_out ?? 0);
-    if (prev) { prev.calls++; prev.tokens += tokens; prev.cost += row.cost_amount ?? 0; }
-    else {
-      const suggested = findDefaultRule(defaults, row) ?? null;
-      seen.set(key, { upstream: row.upstream, model: row.model, calls: 1, tokens, cost: row.cost_amount ?? 0, suggested });
-    }
-  }
-  // 补充内置参考价目（本机未出现但已预置的模型），让初始化向导有完整可参考的价目清单
-  for (const r of defaults.rules) {
-    const key = `${r.upstream}::${r.model}`;
-    if (!seen.has(key)) seen.set(key, { upstream: r.upstream, model: r.model, calls: 0, tokens: 0, cost: 0, suggested: r });
-  }
-  return {
-    models: [...seen.values()].sort((a, b) => b.calls - a.calls || a.model.localeCompare(b.model)),
-    snapshots: ledger.creditSnapshots(),
-    mode: settings.defaultPricingMode,
-  };
-});
-
-ipcMain.handle('molens:pricing-export', async (_event, scope: unknown) => {
-  const s = scope === 'defaults' || scope === 'merged' ? scope : 'user';
-  const rules = s === 'defaults' ? defaultPricingDoc().rules
-    : s === 'merged' ? mergePricing(pricing, settings.defaultPricingMode).rules
-      : pricing.rules;
-  return exportTemplate(rules, s);
-});
-
-/** 墨镜自己的内置默认价目表（唯一真源：core/pricing/defaults-table.json）——导出与一键导入都用它。 */
-function defaultsTemplate(): PricingTemplateV1 {
-  return exportTemplate(defaultPricingDoc().rules, 'defaults');
-}
-
-ipcMain.handle('molens:pricing-validate', async (_event, jsonText: unknown) => {
-  let parsed: unknown;
-  try { parsed = JSON.parse(String(jsonText ?? '')); }
-  catch (e) { return { ok: false, errors: [`E_JSON: 文件不是合法 JSON：${(e as Error).message}`] }; }
-  const result = validateTemplate(parsed);
-  if (!result.ok) return result;
-  const incoming = result.doc.rules.map(r => ({
-    upstream: r.upstream, model: r.model, software: r.software || undefined,
-    effectiveFrom: r.effectiveFrom || undefined, effectiveTo: r.effectiveTo || undefined,
-    currency: r.currency, inputPer1K: r.inputPer1K, outputPer1K: r.outputPer1K,
-    cacheReadPer1K: r.cacheReadPer1K ?? undefined, cacheWritePer1K: r.cacheWritePer1K ?? undefined,
-    reasoningPer1K: r.reasoningPer1K ?? undefined, pointsPer1K: r.pointsPer1K ?? undefined,
-  }));
-  const skip = previewImport(pricing.rules, incoming, 'skip');
-  const overwrite = previewImport(pricing.rules, incoming, 'overwrite');
-  return { ok: true, doc: result.doc, preview: { skip, overwrite } };
-});
-
-ipcMain.handle('molens:pricing-import', async (_event, input: unknown) => {
-  const payload = (input && typeof input === 'object' ? input : {}) as { jsonText?: string; strategy?: ImportStrategy };
-  let parsed: unknown;
-  try { parsed = JSON.parse(String(payload.jsonText ?? '')); }
-  catch (e) {
-    void pushNotification({ kind: 'pricing', level: 'error', title: '价目表导入失败', detail: `文件不是合法 JSON：${(e as Error).message}` });
-    return { ok: false, errors: [`E_JSON: ${(e as Error).message}`] };
-  }
-  const result = validateTemplate(parsed);
-  if (!result.ok) {
-    void pushNotification({ kind: 'pricing', level: 'error', title: '价目表导入失败', detail: result.errors.slice(0, 2).join('；') });
-    return result;
-  }
-  const incoming: PriceRule[] = result.doc.rules.map(r => ({
-    upstream: r.upstream, model: r.model, software: r.software || undefined,
-    effectiveFrom: r.effectiveFrom || undefined, effectiveTo: r.effectiveTo || undefined,
-    currency: r.currency, inputPer1K: r.inputPer1K, outputPer1K: r.outputPer1K,
-    cacheReadPer1K: r.cacheReadPer1K ?? undefined, cacheWritePer1K: r.cacheWritePer1K ?? undefined,
-    reasoningPer1K: r.reasoningPer1K ?? undefined, pointsPer1K: r.pointsPer1K ?? undefined,
-  }));
-  const preview = previewImport(pricing.rules, incoming, payload.strategy === 'overwrite' ? 'overwrite' : 'skip');
-  pricing = await savePricing(dataDir, { version: pricing.version + 1, rules: preview.rules });
-  ledger.setPricing(mergePricing(pricing, settings.defaultPricingMode));
-  void pushNotification({
-    kind: 'pricing', level: 'success', title: '价目表导入完成',
-    detail: `新增 ${preview.added} 条，覆盖 ${preview.overwritten} 条，跳过 ${preview.skipped} 条`,
-  });
-  return { ok: true, added: preview.added, overwritten: preview.overwritten, skipped: preview.skipped, version: pricing.version };
-});
-
-/**
- * 首次使用：一键导入**墨镜自己的内置默认价目表**（core/pricing/defaults-table.json）。
- * 与「导入本地模板」走同一条路：表 → 严格校验 → 差异预览 → 写入用户费率表（不联网、不读外部软件的库）。
- */
-ipcMain.handle('molens:pricing-import-defaults', async (_event, input: unknown) => {
-  const payload = (input && typeof input === 'object' ? input : {}) as { strategy?: ImportStrategy };
-  const result = validateTemplate(defaultsTemplate());
-  if (!result.ok) {
-    void pushNotification({ kind: 'pricing', level: 'error', title: '内置价目表导入失败', detail: result.errors.slice(0, 2).join('；') });
-    return result;
-  }
-  const incoming: PriceRule[] = result.doc.rules.map(r => ({
-    upstream: r.upstream, model: r.model, software: r.software || undefined,
-    effectiveFrom: r.effectiveFrom || undefined, effectiveTo: r.effectiveTo || undefined,
-    currency: r.currency, inputPer1K: r.inputPer1K, outputPer1K: r.outputPer1K,
-    cacheReadPer1K: r.cacheReadPer1K ?? undefined, cacheWritePer1K: r.cacheWritePer1K ?? undefined,
-    reasoningPer1K: r.reasoningPer1K ?? undefined, pointsPer1K: r.pointsPer1K ?? undefined,
-  }));
-  const preview = previewImport(pricing.rules, incoming, payload.strategy === 'overwrite' ? 'overwrite' : 'skip');
-  pricing = await savePricing(dataDir, { version: pricing.version + 1, rules: preview.rules });
-  ledger.setPricing(mergePricing(pricing, settings.defaultPricingMode));
-  void pushNotification({
-    kind: 'pricing', level: 'success', title: '内置价目表导入完成',
-    detail: `新增 ${preview.added} 条，覆盖 ${preview.overwritten} 条，跳过 ${preview.skipped} 条（内置共 ${incoming.length} 条）`,
-  });
-  return { ok: true, added: preview.added, overwritten: preview.overwritten, skipped: preview.skipped, total: incoming.length, version: pricing.version };
+registerPricingIpc({
+  dataDir,
+  ledger,
+  getPricing: () => pricing,
+  setPricing: doc => { pricing = doc; },
+  getSettings: () => settings,
+  notify: input => { void pushNotification(input); },
 });
 
 ipcMain.handle('molens:ingest-status', async () => lastIngest);
@@ -717,206 +561,14 @@ ipcMain.handle('molens:ingest-source', async (_event, sourceId: unknown) => {
 ipcMain.handle('molens:adapters-probe', async () => probeAdapters());
 ipcMain.handle('molens:env-paths', async () => ({ home: homeOf(), appData: appDataOf(), dataDir }));
 
-// ── 账本导出 / 导入（P3-3）──────────────────────────────────────────
-// 纪律：导出只读不写；导入用 INSERT OR IGNORE + 主键校验，不覆盖既有数据；
-// raw_payload 默认不导出（可能含提示词/回复片段）；大文件分批流式处理 + 进度回报。
-
-function portabilityProgress(phase: 'export' | 'import', done: number, total: number): void {
-  try { window?.webContents.send('molens:ledger-portability-progress', { phase, done, total }); } catch { /* 窗口还没起来 */ }
-}
-
-ipcMain.handle('molens:ledger-export', async (_event, input: unknown) => {
-  const payload = (input && typeof input === 'object' ? input : {}) as { days?: number; includeRawPayload?: boolean; file?: string };
-  const days = typeof payload.days === 'number' && Number.isFinite(payload.days) ? Math.max(0, Math.floor(payload.days)) : 30;
-  const includeRawPayload = payload.includeRawPayload === true;
-  const stamp = new Date().toISOString().slice(0, 10);
-  // 给了 file 就直接写（脚本化/自检用）；否则弹系统对话框让用户选位置。
-  let target = typeof payload.file === 'string' && payload.file ? payload.file : '';
-  if (!target) {
-    const options: Electron.SaveDialogOptions = {
-      title: '导出墨镜账本',
-      defaultPath: path.join(app.getPath('documents'), `molens-ledger-${stamp}.jsonl`),
-      filters: [{ name: 'JSONL（墨镜账本导出）', extensions: ['jsonl'] }],
-    };
-    const save = window ? await dialog.showSaveDialog(window, options) : await dialog.showSaveDialog(options);
-    if (save.canceled || !save.filePath) return { ok: false, canceled: true };
-    target = save.filePath;
-  }
-  const filter = { days };
-  const snapshots = ledger.creditSnapshots();
-  const creditEvents = ledger.creditEvents();
-  const manifest: ExportManifest = {
-    schema: EXPORT_SCHEMA,
-    exportedAt: new Date().toISOString(),
-    app: 'molens',
-    appVersion: app.getVersion(),
-    counts: { events: ledger.countEvents(filter), creditSnapshots: snapshots.length, creditEvents: creditEvents.length },
-    options: { includeRawPayload, days },
-  };
-  const out = fsSync.createWriteStream(target, { encoding: 'utf8' });
-  const writeLine = (value: unknown): Promise<void> => new Promise((resolve, reject) => {
-    out.write(`${JSON.stringify(value)}\n`, (err?: Error | null) => (err ? reject(err) : resolve()));
-  });
-  try {
-    await writeLine(manifest);
-    let done = 0;
-    await ledger.eventsForExport(filter, async rows => {
-      for (const row of rows) await writeLine(toExportEventRow(row, includeRawPayload));
-      done += rows.length;
-      portabilityProgress('export', done, manifest.counts.events);
-    });
-    for (const snapshot of snapshots) await writeLine(toExportCreditSnapshot(snapshot));
-    for (const event of creditEvents) await writeLine(toExportCreditEvent(event));
-    await new Promise<void>((resolve, reject) => out.end((err?: Error | null) => (err ? reject(err) : resolve())));
-    void pushNotification({
-      kind: 'system', level: 'success', title: '账本导出完成',
-      detail: `${manifest.counts.events} 条事件 + ${snapshots.length} 条积分快照 + ${creditEvents.length} 条积分变动`,
-    });
-    return { ok: true, file: target, count: manifest.counts.events, credits: snapshots.length + creditEvents.length, includeRawPayload };
-  } catch (error) {
-    out.destroy();
-    const message = (error as Error).message;
-    void pushNotification({ kind: 'system', level: 'error', title: '账本导出失败', detail: message });
-    return { ok: false, error: message };
-  }
+registerLedgerTransferIpc({
+  dataDir,
+  ledger,
+  getWindow: () => window,
+  getKeepRawPayload: () => settings.keepRawPayload,
+  notify: input => { void pushNotification(input); },
 });
-
-ipcMain.handle('molens:ledger-import', async (_event, input: unknown) => {  const payload = (input && typeof input === 'object' ? input : {}) as { file?: string };
-  let file = typeof payload.file === 'string' && payload.file ? payload.file : '';
-  if (!file) {
-    const options: Electron.OpenDialogOptions = {
-      title: '导入墨镜账本',
-      properties: ['openFile'],
-      filters: [{ name: 'JSONL（墨镜账本导出）', extensions: ['jsonl'] }],
-    };
-    const opened = window ? await dialog.showOpenDialog(window, options) : await dialog.showOpenDialog(options);
-    if (opened.canceled || !opened.filePaths[0]) return { ok: false, canceled: true };
-    file = opened.filePaths[0];
-  }
-  const rl = readline.createInterface({ input: fsSync.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
-  let first = true;
-  let manifest: ExportManifest | null = null;
-  let added = 0;
-  let duplicates = 0;
-  let badLines = 0;
-  let credits = 0;
-  let seen = 0;
-  const batch: Array<{ id: string; event: CallEvent }> = [];
-  const flush = async (): Promise<void> => {
-    if (!batch.length) return;
-    const written = await ledger.insertExportedEvents(batch);
-    added += written.inserted;
-    duplicates += written.duplicates;
-    batch.length = 0;
-  };
-  try {
-    for await (const line of rl) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      if (first) {
-        first = false;
-        manifest = parseExportManifest(trimmed);
-        if (!manifest) return { ok: false, error: '不是墨镜账本导出文件（首行 manifest 缺失或版本不符）' };
-        continue;
-      }
-      const record = parseExportRecord(trimmed);
-      if (!record) { badLines++; continue; }
-      if (record.type === 'event') {
-        // 主键自洽校验：导出 id 与按列还原后算出的 id 不一致 ⇒ 这行不可信，按坏行跳过
-        if (!exportedEventIsConsistent(record)) { badLines++; continue; }
-        const event = eventFromExportRow(record);
-        if (!event) { badLines++; continue; }
-        batch.push({ id: record.id, event });
-        if (batch.length >= 2000) await flush();
-      } else if (record.type === 'creditSnapshot') {
-        const source = record.source;
-        if (source !== 'manual' && source !== 'adapter' && source !== 'points-rule') { badLines++; continue; }
-        await ledger.recordCreditSnapshot({
-          software: record.software, provider: record.provider, balance: record.balance,
-          unit: record.unit, source, note: record.note ?? null, time: record.time,
-        });
-        credits++;
-      } else if (record.type === 'creditEvent') {
-        const reason = record.reason;
-        if (reason !== 'grant' && reason !== 'consume' && reason !== 'reset') { badLines++; continue; }
-        const basis = record.basis === 'reported' || record.basis === 'priced' || record.basis === 'estimated' ? record.basis : null;
-        await ledger.recordCreditEvent({
-          software: record.software, provider: record.provider, delta: record.delta,
-          reason, refEventId: record.ref_event_id ?? null, basis, time: record.time,
-        });
-        credits++;
-      }
-      seen++;
-      if (seen % 2000 === 0) portabilityProgress('import', seen, manifest?.counts.events ?? 0);
-    }
-    await flush();
-    void pushNotification({
-      kind: 'system', level: added > 0 ? 'success' : 'info', title: '账本导入完成',
-      detail: `新增 ${added} 条，重复 ${duplicates} 条，坏行 ${badLines} 条，积分 ${credits} 条`,
-    });
-    return { ok: true, added, duplicates, badLines, credits, file };
-  } catch (error) {
-    const message = (error as Error).message;
-    void pushNotification({ kind: 'system', level: 'error', title: '账本导入失败', detail: message });
-    return { ok: false, error: message };
-  }
-});
-
-/** 账本里原始负载的占用（设置页回显 + 瘦身预览）。 */
-ipcMain.handle('molens:ledger-raw-usage', async () => ({ bytes: ledger.rawPayloadBytes(), keepRawPayload: settings.keepRawPayload }));
-
-/**
- * 瘦身：清除账本里已存的**原始负载**（原始行原文）。
- * 不可撤销 ⇒ 先整份备份 ledger.db 再清；原始行的权威在源文件（还在本机，按「来源+会话+时间」可回源现查）。
- */
-ipcMain.handle('molens:ledger-slim', async () => {
-  try {
-    const bytes = ledger.rawPayloadBytes();
-    if (!bytes) return { ok: true, freed: 0, backup: null };
-    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '').slice(0, 14);
-    const backup = path.join(dataDir, `ledger.db.bak-slim-${stamp}`);
-    await fs.copyFile(path.join(dataDir, 'ledger.db'), backup).catch(error => {
-      throw new Error(`备份账本失败，未执行瘦身：${(error as Error).message}`);
-    });
-    const changed = await ledger.stripRawPayload();
-    void pushNotification({
-      kind: 'system', level: 'success', title: '账本瘦身完成',
-      detail: `清除 ${changed} 条原始负载（约 ${(bytes / 1024 / 1024).toFixed(0)}MB），备份 ${path.basename(backup)}`,
-    });
-    return { ok: true, freed: bytes, changed, backup };
-  } catch (error) {
-    const message = (error as Error).message;
-    void pushNotification({ kind: 'system', level: 'error', title: '账本瘦身失败', detail: message });
-    return { ok: false, error: message };
-  }
-});
-
-ipcMain.handle('molens:credits-get', async () => ({ snapshots: ledger.creditSnapshots(), events: ledger.creditEvents() }));
-ipcMain.handle('molens:credit-snapshot', async (_event, input: unknown) => {
-  const payload = (input && typeof input === 'object' ? input : {}) as Partial<CreditSnapshotInput>;
-  return ledger.recordCreditSnapshot({
-    software: String(payload.software ?? 'unknown'),
-    provider: String(payload.provider ?? 'unknown'),
-    balance: Number(payload.balance) || 0,
-    unit: String(payload.unit ?? 'points'),
-    source: payload.source === 'adapter' || payload.source === 'points-rule' ? payload.source : 'manual',
-    note: typeof payload.note === 'string' ? payload.note : null,
-    time: typeof payload.time === 'string' ? payload.time : undefined,
-  });
-});
-ipcMain.handle('molens:credit-event', async (_event, input: unknown) => {
-  const payload = (input && typeof input === 'object' ? input : {}) as Partial<CreditEventInput>;
-  return ledger.recordCreditEvent({
-    software: String(payload.software ?? 'unknown'),
-    provider: String(payload.provider ?? 'unknown'),
-    delta: Number(payload.delta) || 0,
-    reason: payload.reason === 'grant' || payload.reason === 'reset' ? payload.reason : 'consume',
-    refEventId: typeof payload.refEventId === 'string' ? payload.refEventId : null,
-    basis: payload.basis === 'reported' || payload.basis === 'priced' || payload.basis === 'estimated' ? payload.basis : null,
-    time: typeof payload.time === 'string' ? payload.time : undefined,
-  });
-});
-
+registerCreditsIpc({ ledger });
 ipcMain.handle('molens:sources-get', async () => sourceDoc);
 ipcMain.handle('molens:sources-list', async () => listSources(sourceDoc, await discoverLocalSources()));
 ipcMain.handle('molens:sources-discover', async () => discoverLocalSources());

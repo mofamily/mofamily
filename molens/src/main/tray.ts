@@ -11,6 +11,7 @@ function trayIconPath(): string {
   return path.join(base, nativeTheme.shouldUseDarkColors ? 'tray-night.png' : 'tray-day.png');
 }
 
+/** 主窗口图标路径（打包态优先 resources，开发态优先 build/icon.png；找不到返回 null）。 */
 export function windowIconPath(): string | null {
   const root = app.isPackaged ? process.resourcesPath : app.getAppPath();
   const candidates = app.isPackaged
@@ -19,6 +20,7 @@ export function windowIconPath(): string | null {
   return candidates.find(candidate => fs.existsSync(candidate)) ?? null;
 }
 
+/** 创建系统托盘（显示主窗口 / 退出，跟随系统深浅色换图标）；无图标资源时返回 null 静默降级。 */
 export function createTray(onShow: () => void, onQuit: () => void): AppTray | null {
   const loadIcon = () => {
     const trayPath = trayIconPath();
