@@ -62,10 +62,12 @@ export interface SourceAdapter {
   fingerprint?(opts: { env?: NodeJS.ProcessEnv; file?: string }): Promise<string | null>;
 }
 
+/** 空读结果（未安装/无文件时返回；ok=true 表示「没数据」而非「出错」）。 */
 export function emptyResult(): AdapterReadResult {
   return { ok: true, emitted: 0, rows: 0, events: [], state: null };
 }
 
+/** 给事件补 schema_version（缺省 1）的直通转换。 */
 export function toAdapterEvent(input: CallEvent): CallEvent {
   return {
     ...input,

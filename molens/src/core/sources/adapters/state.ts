@@ -7,6 +7,7 @@
 import fs from 'node:fs/promises';
 import { atomicWrite } from '@mofamily/kernel';
 
+/** 游标协议版本：协议升级时递增，旧版本游标由 readCursorState 判为失效并全量安全重采。 */
 export const ADAPTER_STATE_VERSION = 2;
 
 export interface CursorState {
@@ -14,6 +15,7 @@ export interface CursorState {
   files: Record<string, number>;
 }
 
+/** 空游标（全量重采起点）。 */
 export function emptyCursorState(): CursorState {
   return { version: ADAPTER_STATE_VERSION, files: {} };
 }
@@ -35,6 +37,7 @@ export async function readCursorState(stateFile: string): Promise<CursorState> {
   return emptyCursorState();
 }
 
+/** 原子写游标快照（主进程在明细成功入账后调用）。 */
 export async function writeCursorState(stateFile: string, state: CursorState): Promise<void> {
   await atomicWrite(stateFile, JSON.stringify({ version: ADAPTER_STATE_VERSION, files: state.files }, null, 2));
 }

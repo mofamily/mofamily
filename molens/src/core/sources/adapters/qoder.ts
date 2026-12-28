@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { SourceAdapter, AdapterReadResult } from './types.ts';
 
+/** 定位 Qoder 权益状态文件（%APPDATA%/Qoder/User/aicoding-usage-equity-notice-state.json）。 */
 export function locateQoderState(env: NodeJS.ProcessEnv = process.env, home: string = os.homedir()): string {
   return path.join(env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'Qoder', 'User', 'aicoding-usage-equity-notice-state.json');
 }

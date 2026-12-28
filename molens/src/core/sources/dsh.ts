@@ -34,6 +34,7 @@ export function locateDshDir(env: NodeJS.ProcessEnv = process.env, home?: string
   return path.join(base, '.dsh');
 }
 
+/** DSH 增量快照文件路径（dataDir/dsh-state.json）。 */
 export function dshStateFileOf(dataDir: string): string {
   return path.join(dataDir, 'dsh-state.json');
 }

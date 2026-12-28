@@ -46,6 +46,7 @@ function toEvent(raw: Record<string, unknown>, config: CustomSourceConfig): Call
   return normalizeCallEvent({ ...mapped, source: config.id, rawPayload: JSON.stringify(raw).slice(0, 32_000) });
 }
 
+/** 采集全部启用的自定义来源（JSONL 按字节游标增量读、JSON 全量读，均按幂等键去重）。 */
 export async function ingestCustomSources(opts: {
   dataDir: string;
   ledger: Ledger;
@@ -125,6 +126,7 @@ export async function ingestCustomSources(opts: {
   return result;
 }
 
+/** 自定义来源路径的绝对化（只做只读采集，不改写源文件）。 */
 export function customSourcePathOf(config: CustomSourceConfig): string {
   return path.resolve(config.path);
 }

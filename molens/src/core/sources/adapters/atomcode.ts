@@ -11,6 +11,7 @@ import { homeOf, appDataOf } from '../env-paths.ts';
 import { readCursorState } from './state.ts';
 import { fingerprintOfFiles } from './fingerprint.ts';
 
+/** 定位 AtomCode 计费数据目录（ATOMCODE_DATA_DIR 覆盖优先，否则 ~/.atomcode/datalog）。 */
 export function locateAtomCodeDatalog(env: NodeJS.ProcessEnv = process.env, home: string = homeOf(env)): string {
   return env.ATOMCODE_DATA_DIR ? path.join(env.ATOMCODE_DATA_DIR, 'datalog') : path.join(home, '.atomcode', 'datalog');
 }

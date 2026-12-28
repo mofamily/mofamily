@@ -1,3 +1,5 @@
+// 适配器只读探针（Codex / Qoder / AtomCode）：只列路径、文件名与 JSON 顶层键名，
+// 不读取消息正文、不打印凭据、不臆造 usage 映射；实测通过后才编写专用适配器。
 import { homeOf, appDataOf } from '../env-paths.ts';
 // P2 适配器只读探针（Codex / Qoder / AtomCode）：只列路径、文件名与 JSON 顶层键名，
 // 不读取消息正文、不打印凭据、不臆造 usage 映射；实测通过后才编写专用适配器。
@@ -40,6 +42,7 @@ async function firstFileIn(dir: string, predicate: (name: string) => boolean): P
   return null;
 }
 
+/** 只读探测各适配器数据目录是否存在、列出样例文件顶层键名（不读正文、不打印凭据）。 */
 export async function probeAdapters(env: NodeJS.ProcessEnv = process.env): Promise<ProbeReport[]> {
   const home = homeOf(env);
   const appData = appDataOf(env);

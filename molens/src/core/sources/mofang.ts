@@ -41,6 +41,7 @@ export function locateMofangDataDir(env: NodeJS.ProcessEnv = process.env, home: 
   return current;
 }
 
+/** 墨坊增量快照文件路径（dataDir/mofang-state.json）。 */
 export function mofangStateFileOf(dataDir: string): string {
   return path.join(dataDir, 'mofang-state.json');
 }
