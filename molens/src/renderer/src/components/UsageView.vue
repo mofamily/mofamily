@@ -8,6 +8,8 @@ import { molensApi, fmtPercent, fmtTokens, fmtInt, fmtLatency, fmtCost, fmtTime,
 import { QUICK_OPTIONS, MIN_DATE, type useUsageFilter } from '../composables/useUsageFilter.ts';
 import { normalizeSoftware } from '../../../core/software.ts';
 import { sourceColorVar, sourceBadge } from '../../../core/source-colors.ts';
+import { sourceLabel } from '../../../core/source-labels.ts';
+import { pageCount, pageSlice } from '../../../core/paging.ts';
 import CalendarHeatmap from './CalendarHeatmap.vue';
 
 const f = inject('usageFilter') as ReturnType<typeof useUsageFilter>;
@@ -36,16 +38,12 @@ const showAllDays = ref(false);
 const dateRange = ref<[string, string] | null>(null);
 let scrollEl: HTMLElement | null = null;
 
-const SOURCE_LABEL: Record<string, string> = {
-  bridge: '墨桥', mofang: '墨坊', dsh: 'DSH',
-};
-
 const sourceList = computed(() => {
   const base = f.globalSummary.value ?? f.summary.value;
   const counts = new Map((base?.bySource ?? []).map(s => [s.key, s.calls]));
   const slots = f.settings.value?.colorSlots ?? {};
   const list = (f.stats.value?.sources ?? []).map(s => ({
-    id: s, label: SOURCE_LABEL[s] ?? (s.startsWith('custom-') ? `自定义：${s}` : s),
+    id: s, label: sourceLabel(s),
     calls: counts.get(s) ?? 0, badge: sourceBadge(s), color: sourceColorVar(s, slots),
   }));
   const sorted = f.settings.value?.sourceSort === 'name'
@@ -128,10 +126,10 @@ const filteredRows = computed(() => {
   });
 });
 
-const pagedRows = computed(() => filteredRows.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value));
-const pagedRankRows = computed(() => rankRows.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value));
+const pagedRows = computed(() => pageSlice(filteredRows.value, page.value, pageSize.value));
+const pagedRankRows = computed(() => pageSlice(rankRows.value, page.value, pageSize.value));
 const activeCount = computed(() => section.value === 'logs' ? filteredRows.value.length : rankRows.value.length);
-const totalPages = computed(() => Math.max(1, Math.ceil(activeCount.value / pageSize.value)));
+const totalPages = computed(() => pageCount(activeCount.value, pageSize.value));
 const showRaw = ref<string | null>(null);
 
 const basisText = computed(() => {

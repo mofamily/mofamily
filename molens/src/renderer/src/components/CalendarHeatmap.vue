@@ -11,6 +11,7 @@ import { MIN_YEAR, MAX_YEAR, MIN_DATE, useUsageFilter } from '../composables/use
 import {
   sourceColorVar, sourceBadge, ensureColorSlots, intensityOpacity, intensityTextVar, OTHER_SLOT,
 } from '../../../core/source-colors.ts';
+import { sourceLabel } from '../../../core/source-labels.ts';
 
 const props = defineProps<{
   year: number;
@@ -29,12 +30,6 @@ const emit = defineEmits<{
 }>();
 const f = inject('usageFilter') as ReturnType<typeof useUsageFilter>;
 
-const SOURCE_LABEL: Record<string, string> = {
-  workbuddy: 'WorkBuddy', codearts: 'CodeArts', minimax: 'MiniMax Code',
-  qwen: '千问', lingxi: 'WPS 灵犀', claude: 'Claude Code', atomcode: 'AtomCode', codex: 'Codex',
-  mofang: '墨坊', dsh: 'DSH', bridge: '墨桥', cagent: 'cagent', zcode: 'ZCode', autoclaw: 'AutoClaw',
-  qoder: 'Qoder', 'qoder-cn': 'Qoder CN', 'qoderwork-cn': 'QoderWork CN',
-};
 const SOURCE_ORDER = ['workbuddy', 'codearts', 'minimax', 'qwen', 'lingxi', 'claude', 'atomcode', 'codex'];
 const pad = (n: number) => String(n).padStart(2, '0');
 const dayKey = (y: number, m: number, d: number) => `${y}-${pad(m)}-${pad(d)}`;
@@ -209,7 +204,7 @@ function showTip(event: MouseEvent, day: string, metric: 'tokens' | 'calls' | 'c
     y: Math.min(event.clientY + 14, window.innerHeight - 240),
     title: `${day} · ${total}`,
     rows: [...sourcesOfDay(day)].sort((a, b) => b.tokens - a.tokens).map(s => ({
-      color: s.color, badge: s.badge, label: SOURCE_LABEL[s.key] ?? s.key, calls: s.calls, tokens: s.tokens,
+      color: s.color, badge: s.badge, label: sourceLabel(s.key), calls: s.calls, tokens: s.tokens,
     })),
   };
 }
@@ -257,7 +252,7 @@ function segmentsOf(bySource: Array<{ key: string; calls: number; tokensIn: numb
       tokensIn: rest.reduce((s, x) => s + x.tokensIn, 0), tokensOut: rest.reduce((s, x) => s + x.tokensOut, 0),
       costTotal: rest.reduce((s, x) => s + x.costTotal, 0) }]
     : main;
-  return list.map(s => ({ key: s.key, label: SOURCE_LABEL[s.key] ?? s.key, color: colorOf(s.key), value: metricOfSource(s) }))
+  return list.map(s => ({ key: s.key, label: sourceLabel(s.key), color: colorOf(s.key), value: metricOfSource(s) }))
     .filter(s => s.value > 0);
 }
 function stackSegments(d: { tokens: number; calls: number; cost: number; bySource: Array<{ key: string; calls: number; tokensIn: number; tokensOut: number; costTotal: number }> }) {
@@ -272,7 +267,7 @@ const rangeSources = computed(() => {
   }
   const list = [...map.values()].sort((a, b) => sourceSlotOf(a.key) - sourceSlotOf(b.key))
     .map(s => ({ ...s, value: metricOfSource({ calls: s.calls, tokensIn: s.tokens, tokensOut: 0, costTotal: s.cost }),
-      color: colorOf(s.key), badge: badgeOf(s.key), label: SOURCE_LABEL[s.key] ?? s.key }));
+      color: colorOf(s.key), badge: badgeOf(s.key), label: sourceLabel(s.key) }));
   const total = list.reduce((a, s) => a + s.value, 0) || 1;
   return list.map(s => ({ ...s, share: s.value / total }));
 });
@@ -354,7 +349,7 @@ const matrixRows = computed(() => {
     });
     const max = Math.max(1, ...vals);
     return {
-      key: k, label: SOURCE_LABEL[k] ?? k, color: colorOf(k), badge: badgeOf(k),
+      key: k, label: sourceLabel(k), color: colorOf(k), badge: badgeOf(k),
       cells: data.cells.map((c, i) => ({ day: c?.day ?? '', val: vals[i],
         opacity: vals[i] > 0 ? intensityOpacity(vals[i], max) : 0,
         calls: c?.bySource.find(x => x.key === k)?.calls ?? 0,
@@ -430,7 +425,7 @@ function switchView(v: typeof view.value, month?: number): void {
           </div>
           <div class="month-dots">
             <span v-for="s in monthTopSources(b.month, 5)" :key="s.key" class="mini-dot"
-              :style="{ background: s.color }" :title="`${SOURCE_LABEL[s.key] ?? s.key} · ${fmtTokens(s.tokens)}`">{{ s.badge }}</span>
+              :style="{ background: s.color }" :title="`${sourceLabel(s.key)} · ${fmtTokens(s.tokens)}`">{{ s.badge }}</span>
           </div>
           <div class="weekdays"><span v-for="w in ['一','二','三','四','五','六','日']" :key="w">{{ w }}</span></div>
           <div class="week-grid">
@@ -463,7 +458,7 @@ function switchView(v: typeof view.value, month?: number): void {
         </div>
         <div class="legend">
           <span v-for="s in legendSources" :key="s.key" class="mini-dot" :style="{ background: s.color }"
-            :title="`${SOURCE_LABEL[s.key] ?? s.key}（槽 ${s.slot}）`">{{ s.badge }}</span>
+            :title="`${sourceLabel(s.key)}（槽 ${s.slot}）`">{{ s.badge }}</span>
         </div>
       </div>
       <p v-if="!loading && yearSummary && (!zoomData || !zoomData.total)" class="empty-year">
@@ -482,7 +477,7 @@ function switchView(v: typeof view.value, month?: number): void {
                 <div v-for="sc in dayMatrix(cell.day).cells" :key="sc.key" class="sub-cell"
                   :class="{ 'more-cell': sc.key === '__more__' }"
                   :style="{ background: sc.color, opacity: sc.opacity, color: sc.text, borderColor: sc.color }"
-                  :title="`${SOURCE_LABEL[sc.key] ?? sc.key} · ${sc.calls} 次 · ${fmtTokens(sc.tokens)}`">
+                  :title="`${sourceLabel(sc.key)} · ${sc.calls} 次 · ${fmtTokens(sc.tokens)}`">
                   <span>{{ sc.badge }}</span>
                   <small v-if="!dayMatrix(cell.day).isSingle && !dayMatrix(cell.day).isQuad">{{ sc.calls }}</small>
                 </div>
@@ -514,7 +509,7 @@ function switchView(v: typeof view.value, month?: number): void {
               <td class="matrix-name"><span class="mini-dot" :style="{ background: r.color }">{{ r.badge }}</span> {{ r.label }}</td>
               <td v-for="(c, i) in r.cells" :key="i" class="matrix-cell"
                 :style="c.val ? { background: r.color, opacity: c.opacity } : undefined"
-                :title="c.day ? `${c.day} · ${SOURCE_LABEL[r.key] ?? r.key} · ${c.calls} 次 · ${fmtTokens(c.tokens)}` : ''" />
+                :title="c.day ? `${c.day} · ${sourceLabel(r.key)} · ${c.calls} 次 · ${fmtTokens(c.tokens)}` : ''" />
             </tr>
           </tbody>
         </table>

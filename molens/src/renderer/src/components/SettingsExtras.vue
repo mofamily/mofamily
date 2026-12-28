@@ -14,6 +14,8 @@ import {
 import { normalizeSoftware } from '../../../core/software.ts';
 import { resolveColorHex } from '../../../core/source-colors.ts';
 import { useUsageFilter } from '../composables/useUsageFilter.ts';
+import { pageCount, pageSlice } from '../../../core/paging.ts';
+import { adapterStatus, usageStatus, accessStatus, collectStatus, type SourceState, type SourceStatusContext } from '../source-status.ts';
 
 const props = defineProps<{ wizardOnly?: boolean; creditsOnly?: boolean; pricingOnly?: boolean; prefsOnly?: boolean }>();
 const emit = defineEmits<{ (e: 'open-wizard'): void; (e: 'open-pricing'): void }>();
@@ -68,8 +70,8 @@ const filteredInitDraft = computed(() => {
     && (!q || `${d.upstream} ${d.model}`.toLowerCase().includes(q)));
 });
 const initUpstreamOptions = computed(() => [...new Set(initDraft.value.map(d => d.upstream))].sort().map(u => ({ label: u, value: u })));
-const wizardPages = computed(() => Math.max(1, Math.ceil(filteredInitDraft.value.length / pageSize.value)));
-const pagedInitDraft = computed(() => filteredInitDraft.value.slice((wizardPage.value - 1) * pageSize.value, wizardPage.value * pageSize.value));
+const wizardPages = computed(() => pageCount(filteredInitDraft.value.length, pageSize.value));
+const pagedInitDraft = computed(() => pageSlice(filteredInitDraft.value, wizardPage.value, pageSize.value));
 const initCreditRows = ref<Array<{ provider: string; balance: number; unit: string }>>([]);
 
 const filters = ref({ search: '', upstream: '', basis: 'all', effective: 'all', sort: 'calls' });
@@ -133,8 +135,8 @@ const filteredRules = computed(() => {
     });
 });
 
-const pagedRules = computed(() => filteredRules.value.slice((rulePage.value - 1) * rulePageSize.value, rulePage.value * rulePageSize.value));
-const rulePages = computed(() => Math.max(1, Math.ceil(filteredRules.value.length / rulePageSize.value)));
+const pagedRules = computed(() => pageSlice(filteredRules.value, rulePage.value, rulePageSize.value));
+const rulePages = computed(() => pageCount(filteredRules.value.length, rulePageSize.value));
 // 过滤条件变了就回到第一页（否则可能停在越界页上，看起来像"没数据"）
 watch(filteredRules, () => { rulePage.value = 1; });
 
@@ -440,64 +442,23 @@ const sourcePage = ref(1);
 const filteredSources = computed(() => {
   const q = sourceSearch.value.trim().toLowerCase();
   if (!q) return sources.value;
-  return sources.value.filter(s => `${s.label} ${s.id.startsWith('custom-') ? '自定义' : '预置'} ${s.note ?? ''} ${adapterStatus(s).label} ${usageStatus(s).label} ${accessStatus(s).label} ${collectStatus(s).label} ${(detailMap.value.get(s.id)?.paths ?? s.paths).join(' ')}`.toLowerCase().includes(q));
+  return sources.value.filter(s => `${s.label} ${s.id.startsWith('custom-') ? '自定义' : '预置'} ${s.note ?? ''} ${adapterStatus(s, statusCtx.value).label} ${usageStatus(s).label} ${accessStatus(s, statusCtx.value).label} ${collectStatus(s, statusCtx.value).label} ${(detailMap.value.get(s.id)?.paths ?? s.paths).join(' ')}`.toLowerCase().includes(q));
 });
 /** 已实现并注册的专用适配器数量：跟随来源清单自动算，避免文案与注册表脱节。 */
 const adapterCount = computed(() => sources.value.filter(s => s.adapterImplemented).length);
-const sourcePages = computed(() => Math.max(1, Math.ceil(filteredSources.value.length / pageSize.value)));
-const pagedSources = computed(() => filteredSources.value.slice((sourcePage.value - 1) * pageSize.value, sourcePage.value * pageSize.value));
+const sourcePages = computed(() => pageCount(filteredSources.value.length, pageSize.value));
+const pagedSources = computed(() => pageSlice(filteredSources.value, sourcePage.value, pageSize.value));
 watch(sourceSearch, () => { sourcePage.value = 1; });
 
-const sourceStates = ref<Record<string, { status: 'collecting' | 'collected' | 'failed'; at: string; inserted: number; skipped?: boolean; error?: string }>>({});
+const sourceStates = ref<Record<string, SourceState>>({});
+/** 四列状态判定上下文：detailMap / sourceStates / 最近一轮采集回显。 */
+const statusCtx = computed<SourceStatusContext>(() => ({
+  detailPaths: new Map([...detailMap.value.entries()].map(([id, d]) => [id, d.paths])),
+  states: sourceStates.value,
+  lastIngest: settings.value?.lastIngest ?? null,
+}));
 /** 采集状态轮询句柄（主进程每轮采集都更新 source-states ⇒ 界面上的状态是活的）。 */
 let liveTimer: number | null = null;
-
-type StatusTag = { label: string; type: 'success' | 'warning' | 'default' | 'info' | 'error' };
-
-/** ① 适配状态：是否有专用适配器/内置接入（enabled 也算已适配）。 */
-function adapterStatus(s: SourceView): StatusTag {
-  if (s.enabled || s.adapterImplemented) return { label: '已适配', type: 'success' };
-  if (detailMap.value.get(s.id)?.paths.length || s.noUsage) return { label: '已发现 · 未适配', type: 'warning' };
-  return { label: '未发现', type: 'default' };
-}
-
-/** ② 用量状态：本机是否落盘可读取的消耗记录及口径。 */
-function usageStatus(s: SourceView): StatusTag {
-  if (s.usageKind === 'exact') return { label: '精确记录', type: 'success' };
-  if (s.usageKind === 'estimated') return { label: '估算记录', type: 'warning' };
-  return { label: '本机无记录', type: 'default' };
-}
-
-/** ③ 接入状态：是否已连上/检测到本机可用数据源。 */
-function accessStatus(s: SourceView): StatusTag {
-  const st = sourceStates.value[s.id];
-  const recent = settings.value?.lastIngest?.adapters?.find(a => a.id === s.id);
-  return (s.enabled || st || recent) ? { label: '已接入', type: 'success' } : { label: '未接入', type: 'default' };
-}
-
-/**
- * ④ 采集状态：最近一轮采集的结果。
- * 口径修正（2026-12-27）：**不能拿「本轮新增 > 0」当「采过」**——
- * 稳态下每轮都没有新数据（增量游标已追平），旧口径会永远显示「未采集」，
- * 而实际上这个源早就有几十年的数据。改成看「这一轮跑没跑过 / 采到没采到」。
- */
-function collectStatus(s: SourceView): StatusTag {
-  const st = sourceStates.value[s.id];
-  if (st?.status === 'collecting') return { label: '采集中', type: 'info' };
-  if (st?.status === 'failed') return { label: '采集失败', type: 'error' };
-  const recent = settings.value?.lastIngest?.adapters?.find(a => a.id === s.id);
-  if (st?.status === 'collected') {
-    if (st.skipped) return { label: '源未变化', type: 'default' };
-    if (st.inserted > 0) return { label: `已采集 +${st.inserted}`, type: 'success' };
-    return { label: '已采集（无新增）', type: 'success' };
-  }
-  if (recent) {
-    if (recent.inserted > 0) return { label: `已采集 +${recent.inserted}`, type: 'success' };
-    return { label: '已采集（无新增）', type: 'success' };
-  }
-  if (s.enabled || s.adapterImplemented) return { label: '未采集', type: 'default' };
-  return { label: '—', type: 'default' };
-}
 
 async function collectOne(id: string): Promise<void> {
   error.value = '';
@@ -623,17 +584,17 @@ onUnmounted(() => { if (liveTimer) window.clearInterval(liveTimer); });
                 </NTag>
               </td>
               <td class="col-status">
-                <NTag size="tiny" :type="adapterStatus(s).type" :bordered="false" round>{{ adapterStatus(s).label }}</NTag>
+                <NTag size="tiny" :type="adapterStatus(s, statusCtx).type" :bordered="false" round>{{ adapterStatus(s, statusCtx).label }}</NTag>
               </td>
               <td class="col-usage">
                 <NTag size="tiny" :type="usageStatus(s).type" :bordered="false" round>{{ usageStatus(s).label }}</NTag>
               </td>
               <td class="col-access">
-                <NTag size="tiny" :type="accessStatus(s).type" :bordered="false" round>{{ accessStatus(s).label }}</NTag>
+                <NTag size="tiny" :type="accessStatus(s, statusCtx).type" :bordered="false" round>{{ accessStatus(s, statusCtx).label }}</NTag>
               </td>
               <td class="col-collect">
-                <NTag size="tiny" :type="collectStatus(s).type" :bordered="false" round>
-                  <span v-if="collectStatus(s).label === '采集中'" class="status-pulse" />{{ collectStatus(s).label }}
+                <NTag size="tiny" :type="collectStatus(s, statusCtx).type" :bordered="false" round>
+                  <span v-if="collectStatus(s, statusCtx).label === '采集中'" class="status-pulse" />{{ collectStatus(s, statusCtx).label }}
                 </NTag>
               </td>
               <td class="mono col-path" :title="(detailMap.get(s.id)?.paths ?? s.paths).join(' ; ')">
@@ -649,7 +610,7 @@ onUnmounted(() => { if (liveTimer) window.clearInterval(liveTimer); });
               </td>
               <td class="col-op">
                 <NButton v-if="s.enabled || s.adapterImplemented" size="tiny" quaternary
-                  :disabled="collectStatus(s).label === '采集中'" @click="collectOne(s.id)">单采</NButton>
+                  :disabled="collectStatus(s, statusCtx).label === '采集中'" @click="collectOne(s.id)">单采</NButton>
                 <NButton v-else-if="detailMap.get(s.id)?.paths.length && !s.noUsage" size="tiny" quaternary
                   @click="useDetectedPath(s.label, detailMap.get(s.id)!.paths[0])">带入路径</NButton>
                 <span v-else class="note">—</span>
