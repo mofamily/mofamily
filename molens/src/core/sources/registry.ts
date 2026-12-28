@@ -137,11 +137,18 @@ export const BUILTIN_SOURCES: SourceDescriptor[] = [
     note: '专用只读适配器已实现（message.usage：input/output/cacheRead/cacheWrite）',
   },
   {
-    id: 'lingxi', label: 'WPS 灵犀 / 番茄小浣熊', kind: 'adapter', granularity: 'single',
+    id: 'lingxi', label: 'WPS 灵犀', kind: 'adapter', granularity: 'single',
     capabilities: ['cacheTokens', 'backfill'],
     readOnly: true, enabled: false, adapterImplemented: true,
-    paths: ['%APPDATA%/WPS 灵犀/app-server-data/state/accounts/*/sessions/*/rollout.jsonl', '~/.office-raccoon/agent/log/sessions/*.jsonl'],
-    note: '专用只读适配器已实现（rollout.jsonl + agent/log/sessions llm.response.data.usage 精确用量）',
+    paths: ['%APPDATA%/WPS 灵犀/app-server-data/state/accounts/*/sessions/*/rollout.jsonl'],
+    note: '专用只读适配器已实现（rollout.jsonl llm.response.data.usage 精确用量）；2026-12-28 起只管 WPS 灵犀自己',
+  },
+  {
+    id: 'xiaohuanxiong', label: '商汤小浣熊', kind: 'adapter', granularity: 'single',
+    capabilities: ['cacheTokens', 'sessionId', 'backfill'],
+    readOnly: true, enabled: false, adapterImplemented: true,
+    paths: ['~/.office-raccoon/agent/sessions/*/session.jsonl'],
+    note: '专用只读适配器已实现（assistant/message 的 usage：prompt/completion 精确用量；口径同它自己「用量监控」面板的「主流程」）；模型名取自 request/header 行',
   },
   {
     id: 'autoclaw', label: 'AutoClaw', kind: 'adapter', granularity: 'single',
@@ -195,7 +202,7 @@ export const CANDIDATE_PATTERNS: CandidatePattern[] = [
   { id: 'doubao', label: '豆包', dirs: ['Doubao', 'DoubaoLinkRouter'] },
   { id: 'monkeycode', label: 'MonkeyCode', dirs: ['com.chaitin.baizhi.monkeycode'] },
   { id: 'marvis', label: 'Marvis', dirs: ['.marvis', 'marvis', 'Marvis'] },
-  { id: 'lingxi', label: 'WPS 灵犀 / 番茄小浣熊', dirs: ['.office-raccoon', 'WPS 灵犀', 'lingxi'], files: ['user-data/local-chat.sqlite3', 'user-data/change_history.db'] },
+  { id: 'lingxi', label: 'WPS 灵犀 / 小浣熊', dirs: ['.office-raccoon', 'WPS 灵犀', 'lingxi'], files: ['user-data/local-chat.sqlite3', 'user-data/change_history.db'] },
   { id: 'autoclaw', label: 'AutoClaw', dirs: ['.openclaw-autoclaw', '.openclaw', 'AutoClaw-official', 'AutoClaw'], files: ['memory/main.sqlite', 'state/openclaw.sqlite'] },
   { id: 'minimax', label: 'MiniMax Code', dirs: ['.minimax', 'MiniMax'], files: ['bunny/data/bunny.sqlite', 'v2/sqlite/runtime-state.sqlite'] },
   { id: 'teleagent', label: 'TeleAgent', dirs: ['TeleAgent'] },
@@ -219,14 +226,17 @@ export const CANDIDATE_PATTERNS: CandidatePattern[] = [
   { id: 'qmind', label: 'QMind', dirs: ['.qmind'] },
 ];
 
+/** 来源注册表落盘路径（dataDir/sources.json）。 */
 export function sourcesFileOf(dataDir: string): string {
   return path.join(dataDir, 'sources.json');
 }
 
+/** 空来源文档（无自定义来源、无启用候选）。 */
 export function emptySourceDoc(): SourceDoc {
   return { version: 1, custom: [], enabledCandidates: [] };
 }
 
+/** 读来源文档；缺文件/坏 JSON → 空文档，只保留 id/path 合法的自定义来源。 */
 export async function loadSourceDoc(dataDir: string): Promise<SourceDoc> {
   const raw = await fs.readFile(sourcesFileOf(dataDir), 'utf8').catch(() => '');
   if (!raw.trim()) return emptySourceDoc();
@@ -240,6 +250,7 @@ export async function loadSourceDoc(dataDir: string): Promise<SourceDoc> {
   } catch { return emptySourceDoc(); }
 }
 
+/** 写来源文档，返回实际写入的内容。 */
 export async function saveSourceDoc(dataDir: string, doc: SourceDoc): Promise<SourceDoc> {
   const clean: SourceDoc = {
     version: typeof doc.version === 'number' ? doc.version : 1,
@@ -284,9 +295,10 @@ const USAGE_KIND: Record<string, 'exact' | 'estimated' | 'none'> = {
   bridge: 'exact', mofang: 'estimated', dsh: 'exact', workbuddy: 'exact', claude: 'exact',
   codex: 'exact', atomcode: 'estimated', qoder: 'exact', 'qoder-cn': 'exact', codearts: 'exact', qwen: 'exact',
   zcode: 'exact', minimax: 'exact', lingxi: 'exact', autoclaw: 'exact',
-  cagent: 'exact', marvis: 'exact', lingma: 'exact',
+  cagent: 'exact', marvis: 'exact', lingma: 'exact', xiaohuanxiong: 'exact',
 };
 
+/** 内置来源 + 本机探测候选 + 自定义来源合并为设置页的来源列表（探测候选默认关闭）。 */
 export function listSources(doc: SourceDoc, candidates: Array<{ id: string; label: string; path: string }> = []): SourceDescriptor[] {
   const list = BUILTIN_SOURCES.map(s => ({
     ...s, paths: [...s.paths],
@@ -338,6 +350,7 @@ export async function discoverLocalSourcesDetailed(extraRoots: string[] = []): P
   return out;
 }
 
+/** 能力项 → 中文标签（设置页展示用）。 */
 export function capabilityLabel(c: Capability): string {
   return {
     latency: '延迟', cost: '成本', httpStatus: 'HTTP 状态', errorText: '错误原文',
