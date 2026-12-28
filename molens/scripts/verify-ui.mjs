@@ -667,7 +667,7 @@ try {
     const srcShot = await send('Page.captureScreenshot', { format: 'png' });
     await fs.writeFile(path.join(os.tmpdir(), 'molens-v11-sources.png'), Buffer.from(srcShot.data, 'base64'));
   } catch { console.log('  [shot] 来源表截图跳过'); }
-  report('02:11 15 款适配器（含 Qoder CN）+ marvis/lingma 已适配', /15 款专用适配器已实现并注册/.test(String(await evaluate(`document.querySelector('.settings-extras')?.textContent ?? ''`))));
+  report('02:11 16 款适配器（含 Qoder CN）+ marvis/lingma 已适配', /16 款专用适配器已实现并注册/.test(String(await evaluate(`document.querySelector('.settings-extras')?.textContent ?? ''`))));
   report('12-27 Qoder CN 与 QoderWork CN 分列为两个来源', await evaluate(`(() => {
     const names = [...document.querySelectorAll('.source-table tbody .col-name')].map(td => td.textContent.trim());
     return names.includes('Qoder CN') && names.includes('QoderWork CN');
@@ -708,7 +708,7 @@ try {
     return Boolean(t) && head.includes('#') && Boolean(cell) && cell.getAttribute('title')
       && Boolean(document.querySelector('.settings-extras .sub-tabs .sub-tab'))
       && /查询软件/.test(document.querySelector('.settings-extras')?.textContent ?? '')
-      && /15 款专用适配器已实现并注册/.test(document.querySelector('.settings-extras')?.textContent ?? '');
+      && /16 款专用适配器已实现并注册/.test(document.querySelector('.settings-extras')?.textContent ?? '');
   })()`));
 
   await evaluate(`Array.from(document.querySelectorAll('.settings-nav-item')).find(b => b.textContent.includes('清理策略'))?.click()`);

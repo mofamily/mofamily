@@ -439,9 +439,12 @@ test('v1.2：Claude Code 适配器（会话 jsonl usage 四字段 + 幂等复采
   await fs.rm(dir, { recursive: true, force: true });
 });
 
-test('v1.2：15 款专用适配器全部注册，Codex 精确 usage 含缓存与推理', async () => {
-  assert.equal(ADAPTERS.length, 15, '15 款默认只读适配器注册（qoder 国际版 + qoder-cn 国内版；gcswitch 汇总已移出）');
+test('v1.2：16 款专用适配器全部注册，Codex 精确 usage 含缓存与推理', async () => {
+  // 2026-12-28：商汤小浣熊从「WPS 灵犀 / 小浣熊」拆出来独立成一款 ⇒ 15 → 16 款。
+  assert.equal(ADAPTERS.length, 16, '16 款默认只读适配器注册（qoder 国际版 + qoder-cn 国内版；gcswitch 汇总已移出；2026-12-28 增商汤小浣熊）');
   assert.deepEqual(ADAPTERS.slice(0, 5).map(a => a.id), ['workbuddy', 'claude', 'codex', 'atomcode', 'qoder']);
+  assert.ok(ADAPTERS.some(a => a.id === 'xiaohuanxiong'), '商汤小浣熊独立注册');
+  assert.ok(!ADAPTERS.some(a => a.id === 'xiaohuanxiong' && a.label.includes('WPS')), '小浣熊与 WPS 灵犀不再合并成一款');
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-codex-'));
   const sessions = path.join(dir, 'sessions');
   await fs.mkdir(sessions, { recursive: true });

@@ -54,7 +54,8 @@ test('lingxi 适配器整轮采集：只入账 llm.response，汇总行不再重
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-lingxi-'));
   const sessionsDir = path.join(dir, 'sessions');
   await fs.mkdir(sessionsDir, { recursive: true });
-  const file = path.join(sessionsDir, 'sess-1.jsonl');
+  // 2026-12-28：lingxi 只管 WPS 灵犀自己（文件是 rollout.jsonl）；小浣熊已拆成独立适配器。
+  const file = path.join(sessionsDir, 'sess-1.rollout.jsonl');
   const lines = [
     traceLine('llm.response', '2026-12-27T11:53:22.233Z', { input_tokens: 265296, output_tokens: 1226, cached_tokens: 261632 }),
     traceLine('llm.response', '2026-12-27T11:52:57.781Z', { input_tokens: 264368, output_tokens: 554, cached_tokens: 260608 }),
