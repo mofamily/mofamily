@@ -3,6 +3,13 @@
 // 少一张表就少一处不一致，重启后从 events 直接重算天然幂等）。
 // 2026-12-24 重构：扩展列 + raw_payload（上游字段正常保留）、from/to 自然范围、
 // byDay 补零日、cost 口径统计、credit 独立账本（余额状态不进 events）。
+//
+// 结构（2026-12-28 按职责拆分，本文件只留「门面」）：
+//   ledger-schema.ts    存储契约：DDL / 扩展列迁移 / 列清单 / 行映射
+//   ledger-types.ts     类型契约：EventRow / 筛选 / 汇总 / 健康 / 积分
+//   ledger-time.ts      时间口径：本地自然日、范围换算、补零日枚举
+//   ledger-aggregate.ts 聚合纯函数：percentile / aggregate / groupBy
+// 下面统一 re-export，外部既有 `from './ledger.ts'` 的导入保持不变。
 
 import fs from 'node:fs/promises';
 import crypto from 'node:crypto';
@@ -12,240 +19,17 @@ import { acquireProcessLock, atomicWrite } from '@mofamily/kernel';
 import type { CallEvent } from '@mofamily/kernel';
 import { applyPricingToRows, type PricingDoc } from './pricing.ts';
 import { normalizeSoftware } from './software.ts';
+import { DDL, blankRow, columnList, missingExtensionColumns, summaryColumnList, toEventRow } from './ledger-schema.ts';
+import { cutoffISO, enumerateDays, isDateTimeString, isDayString, localDay, rangeEndISO, rangeStartISO } from './ledger-time.ts';
+import { aggregate, emptyAggregate, groupBy, percentile } from './ledger-aggregate.ts';
+import type {
+  CreditEventInput, CreditEventRow, CreditSnapshotInput, CreditSnapshotRow,
+  DimAggregate, EventFilter, EventRow, LedgerHealth, LedgerStats, Summary, SummaryOptions,
+} from './ledger-types.ts';
 
-const DDL = `
-CREATE TABLE IF NOT EXISTS events (
-  id TEXT PRIMARY KEY,
-  software TEXT NOT NULL,
-  model TEXT NOT NULL,
-  upstream TEXT NOT NULL,
-  tokens_in INTEGER,
-  tokens_out INTEGER,
-  latency_ms INTEGER,
-  ok INTEGER NOT NULL,
-  category TEXT,
-  time TEXT NOT NULL,
-  source TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_events_time ON events(time);
-CREATE INDEX IF NOT EXISTS idx_events_upstream ON events(upstream);
-CREATE INDEX IF NOT EXISTS idx_events_ok ON events(ok);
--- 按软件/来源过滤是界面的常用动作（表格按来源切换、按软件看账）⇒ 补这两个索引，
--- 免得「时间窗口内全表扫一遍再过滤」。复合索引让「某软件的某段时间」直接走索引。
-CREATE INDEX IF NOT EXISTS idx_events_software ON events(software);
-CREATE INDEX IF NOT EXISTS idx_events_source ON events(source);
-CREATE INDEX IF NOT EXISTS idx_events_software_time ON events(software, time);
-CREATE TABLE IF NOT EXISTS credit_snapshots (
-  id TEXT PRIMARY KEY,
-  time TEXT NOT NULL,
-  software TEXT NOT NULL,
-  provider TEXT NOT NULL,
-  balance REAL NOT NULL,
-  unit TEXT NOT NULL,
-  source TEXT NOT NULL,
-  note TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_credit_snapshots_time ON credit_snapshots(time);
-CREATE TABLE IF NOT EXISTS credit_events (
-  id TEXT PRIMARY KEY,
-  time TEXT NOT NULL,
-  software TEXT NOT NULL,
-  provider TEXT NOT NULL,
-  delta REAL NOT NULL,
-  reason TEXT NOT NULL,
-  ref_event_id TEXT,
-  basis TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_credit_events_time ON credit_events(time);
-`;
-
-/** 新增扩展列（老库 ALTER TABLE 补齐，一律 NULL 不回填假值）。 */
-const EXTENSION_COLUMNS: Array<[string, string]> = [
-  ['http_status', 'INTEGER'],
-  ['error_text', 'TEXT'],
-  ['tokens_cache_read', 'INTEGER'],
-  ['tokens_cache_write', 'INTEGER'],
-  ['tokens_reasoning', 'INTEGER'],
-  ['session_id', 'TEXT'],
-  ['calls_reported', 'INTEGER'],
-  ['cost_amount', 'REAL'],
-  ['cost_currency', 'TEXT'],
-  ['cost_basis', 'TEXT'],
-  ['raw_payload', 'TEXT'],
-];
-
-const EVENT_COLUMNS = 'id, software, model, upstream, tokens_in, tokens_out, latency_ms, ok, category, time, source';
-
-function columnList(): string {
-  return `${EVENT_COLUMNS}, ${EXTENSION_COLUMNS.map(([name]) => name).join(', ')}`;
-}
-
-/**
- * 聚合用的列清单：与 columnList() **同序同形**，但原始负载置 NULL。
- * 聚合/分位数/按日分组根本不用 raw_payload，读它等于把整库原始负载（本机实测 189MB）
- * 拖进内存——全量汇总 1,490ms 的元凶。置 NULL 后列位不变，行结构照旧。
- */
-function summaryColumnList(): string {
-  return columnList().replace('raw_payload', 'NULL AS raw_payload');
-}
-
-export interface EventRow {
-  id: string;
-  software: string;
-  model: string;
-  upstream: string;
-  tokens_in: number | null;
-  tokens_out: number | null;
-  latency_ms: number | null;
-  ok: number;
-  category: string | null;
-  time: string;
-  source: string;
-  http_status: number | null;
-  error_text: string | null;
-  tokens_cache_read: number | null;
-  tokens_cache_write: number | null;
-  tokens_reasoning: number | null;
-  session_id: string | null;
-  calls_reported: number | null;
-  cost_amount: number | null;
-  cost_currency: string | null;
-  cost_basis: string | null;
-  raw_payload: string | null;
-}
-
-export interface EventFilter {
-  /** 回看天数；<=0 表示不限；from/to 存在时以 from/to 为准。 */
-  days?: number;
-  /** 自然日起止 yyyy-MM-dd（含首尾本地日）。 */
-  from?: string;
-  to?: string;
-  upstream?: string;
-  software?: string;
-  model?: string;
-  source?: string;
-  status?: 'all' | 'ok' | 'failed';
-  limit?: number;
-}
-
-export interface SummaryOptions extends EventFilter {
-  /** 是否在 byDay 中补齐窗口内零调用日（默认 true）。 */
-  fillDays?: boolean;
-  /** 是否按来源分解 byDay（日历多软件分色按需开启，默认 false）。 */
-  breakdownBySource?: boolean;
-}
-
-export interface SourceBreakdown {
-  key: string;
-  calls: number;
-  tokensIn: number;
-  tokensOut: number;
-  costTotal: number;
-}
-
-export interface DimAggregate {
-  key: string;
-  calls: number;
-  okCalls: number;
-  successRate: number;
-  tokensIn: number;
-  tokensOut: number;
-  /** token 字段缺失的调用数（缺失记 null 不猜数——单列计数）。 */
-  missingTokens: number;
-  p50: number | null;
-  p95: number | null;
-  /** 有值行 cost_amount 合计；缺失不猜数。 */
-  costTotal: number;
-  /** 缺成本的行数。 */
-  missingCost: number;
-  /** 按 basis 分布（reported / priced / estimated）。 */
-  costBasis: Record<string, number>;
-  /** 缓存读+写 token 合计（仅含缓存字段的来源有值）。 */
-  cacheTokens: number;
-  /** 缓存命中率 = cacheTokens / (tokensIn + cacheTokens)，分母为 0 返回 null。 */
-  cacheHitRate: number | null;
-  /** 按来源分解（仅 breakdownBySource=true 时填充）。 */
-  bySource?: SourceBreakdown[];
-}
-
-export interface Summary {
-  windowDays: number;
-  windowFrom: string | null;
-  windowTo: string | null;
-  calls: number;
-  okCalls: number;
-  successRate: number;
-  tokensIn: number;
-  tokensOut: number;
-  missingTokens: number;
-  p50: number | null;
-  p95: number | null;
-  costTotal: number;
-  missingCost: number;
-  costBasis: Record<string, number>;
-  byDay: DimAggregate[];
-  byUpstream: DimAggregate[];
-  byModel: DimAggregate[];
-  bySoftware: DimAggregate[];
-  bySource: DimAggregate[];
-  bySession: DimAggregate[];
-}
-
-export interface LedgerStats {
-  events: number;
-  firstTime: string | null;
-  lastTime: string | null;
-  upstreams: string[];
-  softwares: string[];
-  sources: string[];
-}
-
-export interface LedgerHealth {
-  windowHours: number;
-  calls: number;
-  okCalls: number;
-  successRate: number;
-  p95LatencyMs: number | null;
-  missingTokens: number;
-  status: 'healthy' | 'degraded' | 'no_data';
-  events: number;
-  lastTime: string | null;
-  /** 近 24h 消耗速率（墨枢积分感知派发消费）。 */
-  burnRate24h: { calls: number; tokens: number; cost: number };
-}
-
-export interface CreditSnapshotInput {
-  time?: string;
-  software: string;
-  provider: string;
-  balance: number;
-  unit: string;
-  source: 'manual' | 'adapter' | 'points-rule';
-  note?: string | null;
-}
-
-export interface CreditEventInput {
-  time?: string;
-  software: string;
-  provider: string;
-  delta: number;
-  reason: 'grant' | 'consume' | 'reset';
-  refEventId?: string | null;
-  basis?: 'reported' | 'priced' | 'estimated' | null;
-}
-
-export interface CreditSnapshotRow extends CreditSnapshotInput {
-  id: string;
-  time: string;
-  note: string | null;
-}
-
-export interface CreditEventRow extends CreditEventInput {
-  id: string;
-  time: string;
-  refEventId: string | null;
-  basis: 'reported' | 'priced' | 'estimated' | null;
-}
+export type * from './ledger-types.ts';
+export { percentile } from './ledger-aggregate.ts';
+export { localDay } from './ledger-time.ts';
 
 /** 幂等键：整行内容 hash——墨镜游标回退重放（字节相同）不会重复计数；
  * 同一毫秒内并发完成的两次调用靠 ok/category/延迟/token 区分。
@@ -260,77 +44,6 @@ export function eventIdOf(event: CallEvent): string {
     .createHash('sha256')
     .update(event.dedupeKey ? `${base}|k:${event.dedupeKey}` : base)
     .digest('hex');
-}
-
-/** 最近邻分位（nearest-rank）：无样本返回 null。 */
-export function percentile(values: number[], p: number): number | null {
-  if (!values.length) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
-  return sorted[index];
-}
-
-/** 本地日（总账按人所在时区的自然日，而不是 UTC）。 */
-export function localDay(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso.slice(0, 10);
-  const pad = (n: number): string => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-}
-
-function dayStartISO(day: string): string {
-  const [y, m, d] = day.split('-').map(Number);
-  return new Date(y, m - 1, d, 0, 0, 0, 0).toISOString();
-}
-
-function dayEndISO(day: string): string {
-  const [y, m, d] = day.split('-').map(Number);
-  return new Date(y, m - 1, d, 23, 59, 59, 999).toISOString();
-}
-
-function isDayString(value: unknown): value is string {
-  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(new Date(`${value}T12:00:00`).getTime());
-}
-
-function isDateTimeString(value: unknown): value is string {
-  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value) && !Number.isNaN(new Date(value).getTime());
-}
-
-function rangeStartISO(value: string): string {
-  return isDateTimeString(value) ? new Date(value).toISOString() : dayStartISO(value);
-}
-
-function rangeEndISO(value: string): string {
-  return isDateTimeString(value) ? new Date(value).toISOString() : dayEndISO(value);
-}
-
-function toEventRow(row: unknown[]): EventRow {
-  const numOrNull = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
-  const txtOrNull = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
-  return {
-    id: String(row[0]),
-    software: String(row[1]),
-    model: String(row[2]),
-    upstream: String(row[3]),
-    tokens_in: numOrNull(row[4]),
-    tokens_out: numOrNull(row[5]),
-    latency_ms: numOrNull(row[6]),
-    ok: Number(row[7]),
-    category: txtOrNull(row[8]),
-    time: String(row[9]),
-    source: String(row[10]),
-    http_status: numOrNull(row[11]),
-    error_text: txtOrNull(row[12]),
-    tokens_cache_read: numOrNull(row[13]),
-    tokens_cache_write: numOrNull(row[14]),
-    tokens_reasoning: numOrNull(row[15]),
-    session_id: txtOrNull(row[16]),
-    calls_reported: numOrNull(row[17]),
-    cost_amount: numOrNull(row[18]),
-    cost_currency: txtOrNull(row[19]),
-    cost_basis: txtOrNull(row[20]),
-    raw_payload: txtOrNull(row[21]),
-  };
 }
 
 export class Ledger {
@@ -424,8 +137,8 @@ export class Ledger {
   private migrate(): void {
     const result = this.db.exec('PRAGMA table_info(events)');
     const existing = new Set((result[0]?.values ?? []).map(row => String(row[1])));
-    for (const [name, type] of EXTENSION_COLUMNS) {
-      if (!existing.has(name)) this.db.run(`ALTER TABLE events ADD COLUMN ${name} ${type}`);
+    for (const [name, type] of missingExtensionColumns(existing)) {
+      this.db.run(`ALTER TABLE events ADD COLUMN ${name} ${type}`);
     }
   }
 
@@ -741,6 +454,26 @@ export class Ledger {
   }
 
   /**
+   * 一次性迁移（2026-12-28）：把**商汤小浣熊**的旧行从 'lingxi' 里摘出去。
+   * 背景：原先一个适配器同时读 WPS 灵犀（%APPDATA%\WPS 灵犀\...\rollout.jsonl）与
+   * 小浣熊（~/.office-raccoon/agent/log/sessions\*.jsonl），两者被并成来源「WPS 灵犀 / 小浣熊」一行。
+   * 2026-12-28 拆成两个来源：小浣熊由独立适配器 xiaohuanxiong 负责（读现役目录 agent/sessions/<hash>/session.jsonl）。
+   *
+   * 判据：raw_payload 里带 `box-agent-session-trace` 的行就是小浣熊旧格式的行（WPS 灵犀的 rollout 没有这个标记）。
+   * 这些行会被新适配器按新主键重新采集（源文件还在）⇒ 这里先删旧的，避免同一次调用算两遍。
+   * 判不准的不动（raw_payload 缺失的老行原样保留）。
+   */
+  async purgeLingxiRaccoonRows(): Promise<number> {
+    this.db.run(
+      `DELETE FROM events WHERE source = 'lingxi' AND raw_payload IS NOT NULL
+        AND raw_payload LIKE '%box-agent-session-trace%'`,
+    );
+    const removed = this.db.getRowsModified();
+    if (removed) await this.persist();
+    return removed;
+  }
+
+  /**
    * 一次性迁移（P4 / 2026-12-27）：瘦身原始负载。
    * raw_payload（原始行，截断 16KB）实测占账本 **70%**（189.6MB / 271.2MB），
    * 且每次入账都要全量重写整个库（sql.js 内存库 ⇒ persist = export + 原子写）。
@@ -909,106 +642,4 @@ export class Ledger {
     this.processLock?.release();
     this.processLock = null;
   }
-}
-
-function cutoffISO(days: number): string {
-  return new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
-}
-
-function enumerateDays(from: string, to: string): string[] {
-  const out: string[] = [];
-  const [fy, fm, fd] = from.split('-').map(Number);
-  const [ty, tm, td] = to.split('-').map(Number);
-  const cur = new Date(fy, fm - 1, fd, 12);
-  const end = new Date(ty, tm - 1, td, 12);
-  let guard = 0;
-  while (cur <= end && guard++ < 4000) {
-    out.push(localDay(cur.toISOString()));
-    cur.setDate(cur.getDate() + 1);
-  }
-  return out;
-}
-
-function blankRow(): EventRow {
-  return {
-    id: '', software: '', model: '', upstream: '',
-    tokens_in: null, tokens_out: null, latency_ms: null, ok: 0, category: null, time: '', source: '',
-    http_status: null, error_text: null, tokens_cache_read: null, tokens_cache_write: null,
-    tokens_reasoning: null, session_id: null, calls_reported: null,
-    cost_amount: null, cost_currency: null, cost_basis: null, raw_payload: null,
-  };
-}
-
-function emptyAggregate(key: string): DimAggregate {
-  return {
-    key, calls: 0, okCalls: 0, successRate: 0, tokensIn: 0, tokensOut: 0,
-    missingTokens: 0, p50: null, p95: null, costTotal: 0, missingCost: 0, costBasis: {},
-    cacheTokens: 0, cacheHitRate: null,
-  };
-}
-
-function aggregate(rows: EventRow[], breakdownBySource = false): Omit<DimAggregate, 'key'> {
-  const sourceMap = breakdownBySource ? new Map<string, SourceBreakdown>() : null;
-  const latencies: number[] = [];
-  let okCalls = 0;
-  let tokensIn = 0;
-  let tokensOut = 0;
-  let missingTokens = 0;
-  let costTotal = 0;
-  let missingCost = 0;
-  let cacheTokens = 0;
-  const costBasis: Record<string, number> = {};
-  for (const row of rows) {
-    if (row.ok) okCalls++;
-    if (row.latency_ms !== null) latencies.push(row.latency_ms);
-    if (row.tokens_in === null || row.tokens_out === null) missingTokens++;
-    tokensIn += row.tokens_in ?? 0;
-    tokensOut += row.tokens_out ?? 0;
-    if (sourceMap) {
-      const s = sourceMap.get(row.source) ?? { key: row.source, calls: 0, tokensIn: 0, tokensOut: 0, costTotal: 0 };
-      s.calls++;
-      s.tokensIn += row.tokens_in ?? 0;
-      s.tokensOut += row.tokens_out ?? 0;
-      s.costTotal += row.cost_amount ?? 0;
-      sourceMap.set(row.source, s);
-    }
-    cacheTokens += (row.tokens_cache_read ?? 0) + (row.tokens_cache_write ?? 0);
-    if (row.cost_amount === null) missingCost++;
-    else {
-      costTotal += row.cost_amount;
-      const basis = row.cost_basis ?? 'unknown';
-      costBasis[basis] = (costBasis[basis] ?? 0) + 1;
-    }
-  }
-  return {
-    calls: rows.length,
-    okCalls,
-    successRate: rows.length ? okCalls / rows.length : 0,
-    tokensIn,
-    tokensOut,
-    missingTokens,
-    p50: percentile(latencies, 50),
-    p95: percentile(latencies, 95),
-    costTotal,
-    missingCost,
-    costBasis,
-    cacheTokens,
-    cacheHitRate: tokensIn + cacheTokens > 0 ? cacheTokens / (tokensIn + cacheTokens) : null,
-    ...(sourceMap ? { bySource: [...sourceMap.values()].sort((a, b) =>
-      (b.tokensIn + b.tokensOut) - (a.tokensIn + a.tokensOut)) } : {}),
-  };
-}
-
-function groupBy(rows: EventRow[], keyOf: (row: EventRow) => string, breakdownBySource = false): DimAggregate[] {
-  const buckets = new Map<string, EventRow[]>();
-  for (const row of rows) {
-    const key = keyOf(row);
-    if (!key) continue;
-    const bucket = buckets.get(key) ?? [];
-    bucket.push(row);
-    buckets.set(key, bucket);
-  }
-  return [...buckets.entries()]
-    .map(([key, bucket]) => ({ key, ...aggregate(bucket, breakdownBySource) }))
-    .sort((a, b) => (a.key === b.key ? 0 : a.key < b.key ? -1 : 1)); // Bug-6 修复：升序 A→Z（byDay 日期 ISO 格式升序=旧→新，UI 侧按需反转）
 }

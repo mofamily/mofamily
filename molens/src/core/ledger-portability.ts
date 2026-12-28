@@ -20,6 +20,7 @@
 import type { CallEvent } from '@mofamily/kernel';
 import { eventIdOf, type EventRow } from './ledger.ts';
 
+/** 账本导出文件 schema 标识（molens-ledger-export/v1）。 */
 export const EXPORT_SCHEMA = 'molens-ledger-export/v1';
 
 export interface ExportManifest {
@@ -112,6 +113,7 @@ export function toExportEventRow(row: EventRow, includeRawPayload: boolean): Exp
   };
 }
 
+/** 积分快照行 → 导出记录。 */
 export function toExportCreditSnapshot(row: {
   id: string; time: string; software: string; provider: string; balance: number;
   unit: string; source: string; note: string | null;
@@ -122,6 +124,7 @@ export function toExportCreditSnapshot(row: {
   };
 }
 
+/** 积分变动行 → 导出记录（refEventId → ref_event_id）。 */
 export function toExportCreditEvent(row: {
   id: string; time: string; software: string; provider: string; delta: number;
   reason: string; refEventId: string | null; basis: string | null;
