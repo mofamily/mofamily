@@ -3,6 +3,7 @@
 // 浅/深色由宿主语义变量自动适配，不硬编码色值；每色必配单字标识，不只靠颜色区分。
 
 export const MAX_SOURCE_SLOTS = 8;
+/** 「其他」聚合槽位（未注册且超出 Top8 的来源都归到这一档）。 */
 export const OTHER_SLOT = 9;
 
 /** 9 个色位的可读颜色名（下标 0..8 对应 --viz-series-1..9），供 UI 选色使用，不暴露内部槽位编号。 */
@@ -21,6 +22,7 @@ export const DEFAULT_SLOT_ORDER = [
   'codex', 'mofang', 'dsh', 'bridge', 'cagent', 'zcode', 'autoclaw', 'qoder', 'qoder-cn',
 ];
 
+/** 来源单字标识（未登记来源取 id 首字母大写，自定义来源去掉 custom- 前缀）。 */
 export function sourceBadge(id: string): string {
   return SOURCE_BADGES[id] ?? (id.replace(/^custom-/, '').trim().charAt(0).toUpperCase() || 'O');
 }
@@ -30,8 +32,10 @@ const HEX = /^#[0-9a-fA-F]{6}$/;
 
 /** 与 App.vue 的 --viz-series-1..9 浅/深两套色板保持一致，用于 NColorPicker 回显当前颜色。 */
 export const SLOT_HEX_LIGHT = ['#2E7D6B', '#3B82F6', '#E07A5F', '#8B5CF6', '#EC4899', '#D97706', '#16A34A', '#DC2626', '#94A3B8'] as const;
+/** 9 个槽位的深色主题 hex 值（与 App.vue 的 --viz-series-* 深色变量保持一致）。 */
 export const SLOT_HEX_DARK = ['#4FB3A0', '#60A5FA', '#F0947A', '#A78BFA', '#F472B6', '#FBBF24', '#4ADE80', '#F87171', '#94A3B8'] as const;
 
+/** 来源槽位：已注册槽位（1..8）优先，其次按 DEFAULT_SLOT_ORDER 顺序分配，其余归「其他」。 */
 export function sourceSlot(id: string, colorSlots: ColorSlots): number {
   const registered = colorSlots[id];
   if (typeof registered === 'number' && registered >= 1 && registered <= MAX_SOURCE_SLOTS) return registered;
@@ -40,6 +44,7 @@ export function sourceSlot(id: string, colorSlots: ColorSlots): number {
   return OTHER_SLOT;
 }
 
+/** 来源展示色：已注册自定义 hex 直接用，否则取槽位 CSS 变量。 */
 export function sourceColorVar(id: string, colorSlots: ColorSlots): string {
   const registered = colorSlots[id];
   if (typeof registered === 'string' && HEX.test(registered)) return registered;

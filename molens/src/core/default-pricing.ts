@@ -55,6 +55,7 @@ export const DEFAULT_PRICING_RULES: PriceRule[] = DEFAULTS_TABLE.rules.map(r => 
   ...(r.pointsPer1K !== null && r.pointsPer1K !== undefined ? { pointsPer1K: r.pointsPer1K } : {}),
 }));
 
+/** 内置默认价目文档（规则逐条浅拷贝，调用方修改不会污染模块级常量）。 */
 export function defaultPricingDoc(): PricingDoc {
   return { version: 1, rules: DEFAULT_PRICING_RULES.map(r => ({ ...r })) };
 }

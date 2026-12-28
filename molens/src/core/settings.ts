@@ -5,6 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { atomicWrite } from '@mofamily/kernel';
 
+/** 明细保留天数默认值与允许范围（设置页滑块 30~720 天）。 */
 export const RETENTION_DEFAULT = 180;
 export const RETENTION_MIN = 30;
 export const RETENTION_MAX = 720;
@@ -57,6 +58,7 @@ export interface MolensSettings {
   onboarded: boolean;
 }
 
+/** 设置项取值净化：非法/缺省输入一律回落默认值，保证读盘结果始终是合法联合类型。 */
 export function clampPricingMode(value: unknown): MolensSettings['defaultPricingMode'] {
   return value === 'missing' ? 'missing' : 'builtin';
 }
@@ -114,10 +116,12 @@ export function clampRetentionDays(value: unknown): number {
   return Math.min(RETENTION_MAX, Math.max(RETENTION_MIN, n));
 }
 
+/** 设置落盘路径（dataDir/settings.json）。 */
 export function settingsFileOf(dataDir: string): string {
   return path.join(dataDir, 'settings.json');
 }
 
+/** 首次启动（无 settings.json）时的默认设置。 */
 export function defaultSettings(): MolensSettings {
   return {
     retentionDays: RETENTION_DEFAULT, defaultPricingMode: 'builtin', sourceNavLayout: 'left',
@@ -162,6 +166,7 @@ export async function loadSettings(dataDir: string): Promise<MolensSettings> {
   }
 }
 
+/** 写设置（净化后落盘），返回实际写入的设置。 */
 export async function saveSettings(dataDir: string, settings: MolensSettings): Promise<MolensSettings> {
   const normalized: MolensSettings = {
     retentionDays: clampRetentionDays(settings.retentionDays),

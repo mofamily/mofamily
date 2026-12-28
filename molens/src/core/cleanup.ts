@@ -26,6 +26,7 @@ export interface CleanupPlan {
   files: string[];
 }
 
+/** 保留期截止点：now 往前推 retentionDays 天的 ISO 时刻（早于它的已消费明细进入清理候选）。 */
 export function cleanupCutoff(retentionDays: number, now = Date.now()): string {
   return new Date(now - retentionDays * 24 * 60 * 60 * 1000).toISOString();
 }

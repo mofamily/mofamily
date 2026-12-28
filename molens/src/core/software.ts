@@ -36,6 +36,7 @@ const UA_PATTERNS: Array<[RegExp, string]> = [
   [/^Mozilla\//i, '浏览器客户端'],
 ];
 
+/** 发起方软件名归一化：把 UA 原值/来源标识映射成可读产品名（仅影响展示与分组，不改写账本）。 */
 export function normalizeSoftware(software: string, upstream = '', source = ''): string {
   const s = String(software || '').trim();
   if (!s || s === 'unknown') return '未知客户端';

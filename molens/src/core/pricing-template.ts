@@ -144,6 +144,7 @@ export function validateTemplate(input: unknown): ValidateResult {
   };
 }
 
+/** 把规则列表导出为 molens-pricing/v1 模板（可选字段缺失时落空串/null）。 */
 export function exportTemplate(rules: PriceRule[], scope: PricingTemplateV1['scope'], currency = 'CNY'): PricingTemplateV1 {
   return {
     schema: 'molens-pricing/v1', version: 1, unit: 'per1K', currency,

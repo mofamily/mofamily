@@ -116,14 +116,17 @@ export const DEFAULT_STRATEGY_CHAIN: PricingStrategy[] = [
   new NonePricing(),
 ];
 
+/** 费率表落盘路径（dataDir/pricing.json）。 */
 export function pricingFileOf(dataDir: string): string {
   return path.join(dataDir, 'pricing.json');
 }
 
+/** 空费率文档（无规则）。 */
 export function emptyPricingDoc(): PricingDoc {
   return { version: 1, rules: [] };
 }
 
+/** 读本地费率表；缺文件/坏 JSON → 空文档，规则只保留 upstream/model 为字符串的条目。 */
 export async function loadPricing(dataDir: string): Promise<PricingDoc> {
   const raw = await fs.readFile(pricingFileOf(dataDir), 'utf8').catch(() => '');
   if (!raw.trim()) return emptyPricingDoc();
@@ -140,6 +143,7 @@ export async function loadPricing(dataDir: string): Promise<PricingDoc> {
   return emptyPricingDoc();
 }
 
+/** 写本地费率表（清洗非法规则后落盘），返回实际写入的内容。 */
 export async function savePricing(dataDir: string, doc: PricingDoc): Promise<PricingDoc> {
   const clean: PricingDoc = {
     version: typeof doc.version === 'number' && doc.version > 0 ? Math.round(doc.version) : 1,

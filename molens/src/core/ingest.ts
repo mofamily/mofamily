@@ -44,6 +44,7 @@ export interface IngestResult {
 const CURSOR_FILE = 'cursor.json';
 const inboundLocks = new Map<string, Promise<unknown>>();
 
+/** 入站采集串行锁：同一 dataDir 的采集任务按到达顺序依次执行（前一个失败不影响后一个）。 */
 export async function withInboundLock<T>(dataDir: string, action: () => Promise<T>): Promise<T> {
   const key = path.resolve(dataDir).toLowerCase();
   const previous = inboundLocks.get(key) ?? Promise.resolve();

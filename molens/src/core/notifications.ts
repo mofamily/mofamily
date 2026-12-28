@@ -27,10 +27,12 @@ export const NOTIFICATION_LIMIT = 200;
 /** 同类事件合并窗口：自动采集 15s 一轮，重复事件不该刷屏——窗口内合并成一条并累计次数。 */
 const MERGE_WINDOW_MS = 10 * 60 * 1000;
 
+/** 通知中心落盘文件路径（dataDir/notifications.json）。 */
 export function notificationsFileOf(dataDir: string): string {
   return path.join(dataDir, 'notifications.json');
 }
 
+/** 读通知历史；缺文件/坏 JSON/非数组 → 空列表，不阻塞启动。 */
 export async function loadNotifications(dataDir: string): Promise<AppNotification[]> {
   const raw = await fs.readFile(notificationsFileOf(dataDir), 'utf8').catch(() => '');
   if (!raw.trim()) return [];
@@ -46,6 +48,7 @@ export async function loadNotifications(dataDir: string): Promise<AppNotificatio
   }
 }
 
+/** 写通知历史（最多保留 NOTIFICATION_LIMIT 条），返回实际写入的列表。 */
 export async function saveNotifications(dataDir: string, list: AppNotification[]): Promise<AppNotification[]> {
   const trimmed = list.slice(0, NOTIFICATION_LIMIT);
   await atomicWrite(notificationsFileOf(dataDir), JSON.stringify(trimmed, null, 2));
@@ -88,6 +91,7 @@ export function markRead(list: AppNotification[], id?: string): AppNotification[
   return list.map(n => (n.id === id ? { ...n, read: true } : n));
 }
 
+/** 未读条数（铃铛角标）。 */
 export function unreadCount(list: AppNotification[]): number {
   return list.filter(n => !n.read).length;
 }
