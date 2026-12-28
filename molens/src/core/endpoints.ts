@@ -7,7 +7,8 @@ import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { acquireProcessLock, atomicWrite, FamilyError, bearerOf, tokenEquals, envelope, newToken } from '@mofamily/kernel';
-import type { Ledger, SummaryOptions } from './ledger.ts';
+import type { Ledger } from './ledger.ts';
+import { clampInt, sanitizeSummaryOptions } from './query-filter.ts';
 
 export interface EndpointHandle {
   port: number;
@@ -33,33 +34,24 @@ export async function ensureToken(tokenFile: string): Promise<string> {
   }
 }
 
-function clampInt(value: string | null, fallback: number, min: number, max: number): number {
-  const n = Math.round(Number(value));
-  if (!Number.isFinite(n)) return fallback;
-  return Math.min(max, Math.max(min, n));
-}
-
-function asDay(value: string | null): string | undefined {
-  return value && (/^\d{4}-\d{2}-\d{2}$/.test(value) || /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value)) ? value : undefined;
-}
-
 /** 路由：GET only；query 解析在 handler 内做。返回 payload 交信封包装。 */
 function route(ledger: Ledger, pathname: string, query: URLSearchParams, healthThreshold = 0.9): Record<string, unknown> {
   if (pathname === '/ledger/health') {
     return ledger.health(clampInt(query.get('windowHours'), 24, 1, 24 * 365), healthThreshold) as unknown as Record<string, unknown>;
   }
   if (pathname === '/ledger/summary') {
-    const opts: SummaryOptions = {
-      days: clampInt(query.get('days'), 7, 0, 3650),
-      from: asDay(query.get('from')),
-      to: asDay(query.get('to')),
-      upstream: query.get('upstream') || undefined,
-      software: query.get('software') || undefined,
-      model: query.get('model') || undefined,
-      source: query.get('source') || undefined,
-      status: query.get('status') === 'ok' || query.get('status') === 'failed' ? query.get('status') as 'ok' | 'failed' : 'all',
+    // query 全是字符串：统一交给 sanitizeSummaryOptions 净化（非法值回落默认，不抛错）
+    const opts = sanitizeSummaryOptions({
+      days: query.get('days') ?? undefined,
+      from: query.get('from') ?? undefined,
+      to: query.get('to') ?? undefined,
+      upstream: query.get('upstream') ?? undefined,
+      software: query.get('software') ?? undefined,
+      model: query.get('model') ?? undefined,
+      source: query.get('source') ?? undefined,
+      status: query.get('status') ?? undefined,
       breakdownBySource: query.get('breakdownBySource') === '1' || query.get('breakdownBySource') === 'true',
-    };
+    });
     return ledger.summary(opts) as unknown as Record<string, unknown>;
   }
   if (pathname === '/ledger/credits') {
