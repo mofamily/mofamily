@@ -7,10 +7,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { CallEvent } from '@mofamily/kernel';
 import type { SourceAdapter, AdapterReadResult } from './types.ts';
-import { readCursorState, safeAdvanceOffset } from './state.ts';
 import { fingerprintOfFiles } from './fingerprint.ts';
+import { readJsonlIncremental } from './jsonl-cursor.ts';
 
 import { homeOf } from '../env-paths.ts';
+/** 定位 WorkBuddy 会话目录（WORKBUDDY_DATA_DIR 覆盖优先，否则 ~/.workbuddy/projects）。 */
 export function locateWorkBuddyProjects(env: NodeJS.ProcessEnv = process.env, home: string = homeOf(env)): string {
   return path.join(env.WORKBUDDY_DATA_DIR || home, '.workbuddy', 'projects');
 }
@@ -36,13 +37,8 @@ function isoOf(v: unknown): string | null {
   return null;
 }
 
-function parseLine(line: string): CallEvent | null {
-  let raw: Record<string, unknown>;
-  try {
-    const parsed = JSON.parse(line) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    raw = parsed as Record<string, unknown>;
-  } catch { return null; }
+/** 单行解析：`providerData.rawUsage`（或回退 `message.usage`）→ 事件。 */
+function parseLine(raw: Record<string, unknown>, line: string): CallEvent | null {
   const provider = raw.providerData && typeof raw.providerData === 'object'
     ? raw.providerData as Record<string, unknown> : null;
   const message = raw.message && typeof raw.message === 'object' ? raw.message as Record<string, unknown> : null;
@@ -83,32 +79,16 @@ export const workbuddyAdapter: SourceAdapter = {
   },
   async read({ stateFile, env = process.env }): Promise<AdapterReadResult> {
     const files = await listFiles(locateWorkBuddyProjects(env));
-    if (!files.length) return { ok: true, emitted: 0, rows: 0, events: [], state: null };
-    const state = await readCursorState(stateFile);
-    // 源路径变更检测：游标里的老文件一个都没出现在当前扫描结果里 ⇒ 换了机器/改了家目录/搬了盘符
-    const knownFiles = Object.keys(state.files).length;
-    const pathsChanged = knownFiles > 0 && files.every(file => !(file in state.files));
-    const events: CallEvent[] = [];
-    for (const file of files) {
-      const bytes = await fs.readFile(file).catch(() => null);
-      if (!bytes) continue;
-      let offset = state.files[file] ?? 0;
-      if (offset > bytes.length) offset = 0;
-      const chunk = bytes.subarray(offset);
-      const lastNewline = chunk.lastIndexOf(0x0a);
-      if (lastNewline < 0) continue;
-      let suspicious = 0;
-      let emittedFromFile = 0;
-      for (const line of chunk.subarray(0, lastNewline + 1).toString('utf8').split('\n')) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        const event = parseLine(trimmed);
-        if (event) { events.push(event); emittedFromFile++; }
-        else if (trimmed.startsWith('{')) suspicious++;
-      }
-      state.files[file] = safeAdvanceOffset(offset, lastNewline, suspicious, emittedFromFile);
-    }
+    const read = await readJsonlIncremental({
+      files,
+      stateFile,
+      parse: (row, line) => parseLine(row, line),
+      isSuspicious: line => line.startsWith('{'),
+    });
     // 第一段只读：事件与游标快照交主进程，入账成功后才落盘
-    return { ok: true, emitted: events.length, rows: files.length, events, state, pathsChanged };
+    return {
+      ok: true, emitted: read.events.length, rows: read.rows,
+      events: read.events, state: read.state, pathsChanged: read.pathsChanged,
+    };
   },
 };

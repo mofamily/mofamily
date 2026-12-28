@@ -7,9 +7,10 @@ import path from 'node:path';
 import type { CallEvent } from '@mofamily/kernel';
 import type { SourceAdapter, AdapterReadResult } from './types.ts';
 import { homeOf, appDataOf } from '../env-paths.ts';
-import { readCursorState, safeAdvanceOffset } from './state.ts';
 import { fingerprintOfFiles } from './fingerprint.ts';
+import { readJsonlIncremental } from './jsonl-cursor.ts';
 
+/** 定位 Claude Code 会话目录（CLAUDE_DATA_DIR 覆盖优先，否则 ~/.claude/projects）。 */
 export function locateClaudeProjects(env: NodeJS.ProcessEnv = process.env, home: string = homeOf(env)): string {
   return env.CLAUDE_DATA_DIR ? path.join(env.CLAUDE_DATA_DIR, 'projects') : path.join(home, '.claude', 'projects');
 }
@@ -33,13 +34,8 @@ async function listSessionFiles(projectsDir: string): Promise<Array<{ file: stri
   return out;
 }
 
-function parseLine(line: string, sessionId: string): CallEvent | null {
-  let raw: Record<string, unknown>;
-  try {
-    const parsed = JSON.parse(line) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    raw = parsed as Record<string, unknown>;
-  } catch { return null; }
+/** 单行解析：`message.usage`（input/output/cache_read/cache_creation）→ 事件。 */
+function parseLine(raw: Record<string, unknown>, line: string, sessionId: string): CallEvent | null {
   const message = raw.message && typeof raw.message === 'object' && !Array.isArray(raw.message)
     ? raw.message as Record<string, unknown> : null;
   if (!message) return null;
@@ -84,33 +80,18 @@ export const claudeAdapter: SourceAdapter = {
   async read({ stateFile, env = process.env }): Promise<AdapterReadResult> {
     const projectsDir = locateClaudeProjects(env);
     const sessions = await listSessionFiles(projectsDir);
-    if (!sessions.length) return { ok: true, emitted: 0, rows: 0, events: [], state: null };
-    const state = await readCursorState(stateFile);
-    // 源路径变更检测：游标里的老文件一个都没出现在当前扫描结果里 ⇒ 换了机器/改了家目录/搬了盘符
-    const knownFiles = Object.keys(state.files).length;
-    const pathsChanged = knownFiles > 0 && sessions.every(({ file }) => !(file in state.files));
-    const events: CallEvent[] = [];
-    let badLines = 0;
-    for (const { file, sessionId } of sessions) {
-      const bytes = await fs.readFile(file).catch(() => null);
-      if (!bytes) continue;
-      let offset = state.files[file] ?? 0;
-      if (offset > bytes.length) offset = 0;
-      const chunk = bytes.subarray(offset);
-      const lastNewline = chunk.lastIndexOf(0x0a);
-      if (lastNewline < 0) continue;
-      let suspicious = 0;
-      let emittedFromFile = 0;
-      for (const line of chunk.subarray(0, lastNewline + 1).toString('utf8').split('\n')) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        const event = parseLine(trimmed, sessionId);
-        if (event) { events.push(event); emittedFromFile++; }
-        else { badLines++; if (trimmed.startsWith('{')) suspicious++; }
-      }
-      state.files[file] = safeAdvanceOffset(offset, lastNewline, suspicious, emittedFromFile);
-    }
+    const sessionIdByFile = new Map(sessions.map(({ file, sessionId }) => [file, sessionId]));
+    const read = await readJsonlIncremental({
+      files: sessions.map(({ file }) => file),
+      stateFile,
+      parse: (row, line, file) => parseLine(row, line, sessionIdByFile.get(file) ?? ''),
+      isSuspicious: line => line.startsWith('{'),
+      countBadLinesInRows: true,   // 历史口径：rows = 会话文件数 + 坏行数
+    });
     // 第一段只读：事件与游标快照交主进程，入账成功后才落盘
-    return { ok: true, emitted: events.length, rows: sessions.length + badLines, events, state, pathsChanged };
+    return {
+      ok: true, emitted: read.events.length, rows: read.rows,
+      events: read.events, state: read.state, pathsChanged: read.pathsChanged,
+    };
   },
 };

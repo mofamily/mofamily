@@ -5,8 +5,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { CallEvent } from '@mofamily/kernel';
 import type { SourceAdapter, AdapterReadResult } from './types.ts';
-import { readCursorState, safeAdvanceOffset } from './state.ts';
 import { fingerprintOfFiles } from './fingerprint.ts';
+import { readJsonlIncremental } from './jsonl-cursor.ts';
 
 export interface SessionSpec {
   id: string;
@@ -84,6 +84,7 @@ async function listFiles(dir: string, match: (f: string) => boolean, out: string
   return out;
 }
 
+/** 把一份 SessionSpec 装配成只读 SourceAdapter（locate / fingerprint / read）。 */
 export function makeSessionAdapter(spec: SessionSpec): SourceAdapter {
   return {
     id: spec.id, label: spec.label, granularity: 'single', capabilities: spec.capabilities,
@@ -104,38 +105,18 @@ export function makeSessionAdapter(spec: SessionSpec): SourceAdapter {
       for (const root of spec.roots(env)) {
         await listFiles(root, spec.match, files);
       }
-      if (!files.length) return { ok: true, emitted: 0, rows: 0, events: [], state: null };
-      const state = await readCursorState(stateFile);
-      // 源路径变更检测：游标里的老文件一个都没出现在当前扫描结果里 ⇒ 换了机器/改了家目录/搬了盘符
-      const knownFiles = Object.keys(state.files).length;
-      const hits = knownFiles > 0 ? files.filter(file => file in state.files).length : 0;
-      const pathsChanged = knownFiles > 0 && hits === 0;
-      const events: CallEvent[] = [];
-      for (const file of files) {
-        const bytes = await fs.readFile(file).catch(() => null);
-        if (!bytes) continue;
-        let offset = state.files[file] ?? 0;
-        if (offset > bytes.length) offset = 0;
-        const chunk = bytes.subarray(offset);
-        const lastNewline = chunk.lastIndexOf(0x0a);
-        if (lastNewline < 0) continue;
-        let suspicious = 0;
-        let emittedFromFile = 0;
-        for (const line of chunk.subarray(0, lastNewline + 1).toString('utf8').split('\n')) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          try {
-            const parsed = JSON.parse(trimmed) as unknown;
-            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-            const event = spec.extract(parsed as Record<string, unknown>, file);
-            if (event) { events.push(event); emittedFromFile++; }
-            else suspicious++;
-          } catch { /* 非 JSON 坏行跳过 */ }
-        }
-        state.files[file] = safeAdvanceOffset(offset, lastNewline, suspicious, emittedFromFile);
-      }
+      const read = await readJsonlIncremental({
+        files,
+        stateFile,
+        parse: (row, _line, file) => spec.extract(row, file),
+        // 会话文件里 user/tool/元数据行本来就该跳过：只有「是 JSON 对象却没解析出事件」才算可疑
+        isSuspicious: (_line, parsed) => parsed !== null,
+      });
       // 第一段只读：游标快照交主进程，入账成功后才落盘
-      return { ok: true, emitted: events.length, rows: files.length, events, state, pathsChanged };
+      return {
+        ok: true, emitted: read.events.length, rows: read.rows,
+        events: read.events, state: read.state, pathsChanged: read.pathsChanged,
+      };
     },
   };
 }
@@ -234,11 +215,13 @@ export const MINIMAX_SPEC: SessionSpec = {
 
 export const LINGXI_SPEC: SessionSpec = {
   id: 'lingxi', label: 'WPS 灵犀', capabilities: ['cacheTokens', 'backfill'],
+  // 2026-12-28：只读 WPS 灵犀自己的落盘（%APPDATA%\WPS 灵犀\...rollout.jsonl）。
+  // 原先这里同时读 ~/.office-raccoon/agent/log/sessions（小浣熊的旧格式副本）⇒ 两个软件被并成一行，
+  // 归属也混在一起；现在商汤小浣熊 由独立适配器 xiaohuanxiong 负责（见 adapters/xiaohuanxiong.ts）。
   roots: (env = process.env) => [
     path.join(APPDATA(env), 'WPS 灵犀', 'app-server-data', 'state', 'accounts'),
-    path.join(HOME(env), '.office-raccoon', 'agent', 'log', 'sessions'),
   ],
-  match: f => f.endsWith('rollout.jsonl') || (f.endsWith('.jsonl') && f.includes('sessions')),
+  match: f => f.endsWith('rollout.jsonl'),
   extract(row) {
     // ⚠️ 事件类型过滤（2026-12-27 修正，详见 docs/molens/dev/多软件Token统计口径差异-补充取证与方案修正）：
     // WPS 灵犀的会话 trace 里 **5 类事件都带 usage**——

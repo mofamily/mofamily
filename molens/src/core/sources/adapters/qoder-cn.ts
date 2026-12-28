@@ -10,11 +10,12 @@ import path from 'node:path';
 import type { CallEvent } from '@mofamily/kernel';
 import type { SourceAdapter, AdapterReadResult } from './types.ts';
 import { homeOf } from '../env-paths.ts';
-import { readCursorState, safeAdvanceOffset } from './state.ts';
+import { readJsonlIncremental } from './jsonl-cursor.ts';
 
 /** QoderWork CN 会话目录标记：同一 projects 根下，靠目录名区分。 */
 const QODERWORK_MARK = 'qoderworkcn-workspace';
 
+/** 定位 QoderWork CN 会话目录（QODER_CN_DATA_DIR 覆盖优先，否则 ~/.qoder-cn/projects）。 */
 export function locateQoderCnProjects(env: NodeJS.ProcessEnv = process.env, home: string = homeOf(env)): string {
   return env.QODER_CN_DATA_DIR ? path.join(env.QODER_CN_DATA_DIR, 'projects') : path.join(home, '.qoder-cn', 'projects');
 }
@@ -40,14 +41,19 @@ function iso(value: unknown): string | null {
   return null;
 }
 
-/** 单行解析：只认 assistant + message.usage，且四项 token 至少有一项 > 0。 */
-export function parseQoderCnLine(line: string, file: string): CallEvent | null {
+/** 单行解析：只认 assistant + message.usage，且四项 token 至少有一项 > 0。
+ *  input 可以是已解析的 JSON 对象（读取器传入）或原始行字符串（单测/外部复用）。 */
+export function parseQoderCnLine(inputRaw: Record<string, unknown> | string, file: string): CallEvent | null {
   let raw: Record<string, unknown>;
-  try {
-    const parsed = JSON.parse(line) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    raw = parsed as Record<string, unknown>;
-  } catch { return null; }
+  if (typeof inputRaw === 'string') {
+    try {
+      const parsed = JSON.parse(inputRaw) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      raw = parsed as Record<string, unknown>;
+    } catch { return null; }
+  } else {
+    raw = inputRaw;
+  }
   if (raw.type !== 'assistant') return null;
   const message = raw.message && typeof raw.message === 'object' && !Array.isArray(raw.message)
     ? raw.message as Record<string, unknown> : null;
@@ -90,37 +96,18 @@ export const qoderCnAdapter: SourceAdapter = {
   async read({ stateFile, env = process.env }): Promise<AdapterReadResult> {
     const root = locateQoderCnProjects(env);
     const files = (await listFiles(root)).filter(file => !file.toLowerCase().includes(QODERWORK_MARK));
-    if (!files.length) return { ok: true, emitted: 0, rows: 0, events: [], state: null };
-    const state = await readCursorState(stateFile);
-    // 源路径变更检测：游标里的老文件一个都没出现在当前扫描结果里 ⇒ 换了机器/改了家目录
-    const knownFiles = Object.keys(state.files).length;
-    const pathsChanged = knownFiles > 0 && files.every(file => !(file in state.files));
-    const events: CallEvent[] = [];
-    let badLines = 0;
-    for (const file of files) {
-      const bytes = await fs.readFile(file).catch(() => null);
-      if (!bytes) continue;
-      let offset = state.files[file] ?? 0;
-      if (offset > bytes.length) offset = 0;
-      const chunk = bytes.subarray(offset);
-      const lastNewline = chunk.lastIndexOf(0x0a);
-      if (lastNewline < 0) continue; // 尾行未写完，等下一轮
-      let suspicious = 0;
-      let emittedFromFile = 0;
-      for (const line of chunk.subarray(0, lastNewline + 1).toString('utf8').split('\n')) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        const event = parseQoderCnLine(trimmed, file);
-        if (event) { events.push(event); emittedFromFile++; }
-        else {
-          badLines++;
-          // 只有「看着像 assistant 却解析不出」才视为协议可疑；user/tool 行本来就该跳过
-          if (trimmed.includes('"type":"assistant"')) suspicious++;
-        }
-      }
-      state.files[file] = safeAdvanceOffset(offset, lastNewline, suspicious, emittedFromFile);
-    }
+    const read = await readJsonlIncremental({
+      files,
+      stateFile,
+      parse: (row, _line, file) => parseQoderCnLine(row, file),
+      // 只有「看着像 assistant 却解析不出」才视为协议可疑；user/tool 行本来就该跳过
+      isSuspicious: line => line.includes('"type":"assistant"'),
+      countBadLinesInRows: true,   // 历史口径：rows = 文件数 + 坏行数
+    });
     // 第一段只读：事件与游标快照交主进程，入账成功后才落盘
-    return { ok: true, emitted: events.length, rows: files.length + badLines, events, state, pathsChanged };
+    return {
+      ok: true, emitted: read.events.length, rows: read.rows,
+      events: read.events, state: read.state, pathsChanged: read.pathsChanged,
+    };
   },
 };
