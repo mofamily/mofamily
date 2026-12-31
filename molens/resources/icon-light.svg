@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
+  <!-- 墨镜 MoLens · 亮色形态（深色任务栏用）：瓷白底 + 深墨/天蓝镜片；外圈与其他家族产品同款内缩 -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FBF8F1"/>
+      <stop offset="1" stop-color="#EFE9DC"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="92" height="92" rx="22" fill="url(#bg)"/>
+  <rect x="3" y="3" width="90" height="90" rx="21" fill="none" stroke="#26241F" stroke-opacity=".22" stroke-width="2"/>
+  <rect x="9" y="9" width="78" height="78" rx="17" fill="none" stroke="#3B86C4" stroke-width="5" opacity=".45"/>
+  <path d="M12 48H84" fill="none" stroke="#3B86C4" stroke-width="5" stroke-linecap="round" opacity=".55"/>
+  <path d="M29 13C60 25 60 71 29 83C10 68 10 28 29 13Z" fill="none" stroke="#26241F" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M67 13C36 25 36 71 67 83C86 68 86 28 67 13Z" fill="none" stroke="#2F78B8" stroke-width="6" stroke-linejoin="round"/>
+  <circle cx="48" cy="48" r="4.5" fill="#2F78B8"/>
+</svg>

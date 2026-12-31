@@ -245,6 +245,8 @@ function emit(chrome, asset) {
 const ASSETS = [
   { svg: 'resources/icon.svg', png: 'build/icon.png', size: 512, minRatio: 0.5 },
   { svg: 'resources/icon.svg', png: 'build/icon-256.png', size: 256, minRatio: 0.5 },
+  // 深色任务栏用的亮色形态（双形态自适应；打包 extraResources 会带上 resources/icon-light.png）
+  { svg: 'resources/icon-light.svg', png: 'resources/icon-light.png', size: 512, minRatio: 0.5 },
   { svg: 'resources/tray-icon-day.svg', png: 'resources/tray-day.png', size: 32, minRatio: 0.05 },
   { svg: 'resources/tray-icon-night.svg', png: 'resources/tray-night.png', size: 32, minRatio: 0.05 },
   { svg: 'resources/tray-icon-template.svg', png: 'resources/trayTemplate.png', size: 32, minRatio: 0.05 },
