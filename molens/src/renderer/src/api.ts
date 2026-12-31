@@ -40,9 +40,17 @@ export interface DimAggregateView {
   costTotal: number;
   missingCost: number;
   costBasis: Record<string, number>;
+  inputWithCache: number;
   cacheTokens: number;
   cacheHitRate: number | null;
-  bySource?: Array<{ key: string; calls: number; tokensIn: number; tokensOut: number; costTotal: number }>;
+  cacheHitRateAll: number | null;
+  cacheHitRateCached: number | null;
+  inputWithCacheCached: number;
+  cacheTokensCached: number;
+  cacheReportedRows: number;
+  cacheMode: 'all' | 'cached-only';
+  costByCurrency: Record<string, number>;
+  bySource?: Array<{ key: string; calls: number; tokensIn: number; tokensOut: number; costTotal: number; costByCurrency?: Record<string, number> }>;
 }
 
 export interface SummaryView {
@@ -60,8 +68,16 @@ export interface SummaryView {
   costTotal: number;
   missingCost: number;
   costBasis: Record<string, number>;
+  inputWithCache: number;
   cacheTokens: number;
   cacheHitRate: number | null;
+  cacheHitRateAll: number | null;
+  cacheHitRateCached: number | null;
+  inputWithCacheCached: number;
+  cacheTokensCached: number;
+  cacheReportedRows: number;
+  cacheMode: 'all' | 'cached-only';
+  costByCurrency: Record<string, number>;
   byDay: DimAggregateView[];
   byUpstream: DimAggregateView[];
   byModel: DimAggregateView[];
@@ -82,6 +98,17 @@ export interface SummaryFilterView {
   fillDays?: boolean;
   /** 按来源分解（byDay.bySource）——默认关闭，不增开销。 */
   breakdownBySource?: boolean;
+  /** 缓存命中率口径：all=全部来源 / cached-only=仅上报过缓存的来源。 */
+  cacheMode?: 'all' | 'cached-only';
+}
+
+/** 重算历史成本的结果（预览与执行同口径）：before / after 按币种分别合计。 */
+export interface PricingRecalcSummaryView {
+  scanned: number;
+  changed: number;
+  missing: number;
+  before: Record<string, number>;
+  after: Record<string, number>;
 }
 
 export interface IngestResultView {
@@ -95,6 +122,89 @@ export interface IngestResultView {
   mofang?: { ok: boolean; error?: string; emitted?: number; inserted?: number; rows?: number };
   dsh?: { ok: boolean; error?: string; emitted?: number; inserted?: number; rows?: number };
   custom?: { sources: number; inserted: number; duplicates: number; badLines: number; errors: Array<{ id: string; error: string }> };
+  /** 逐来源采集报告（全部采集时由主进程生成）。 */
+  report?: IngestReportView;
+  /** 采集完成后账本里的事件总数。 */
+  ledgerTotal?: number;
+  /** 本次采集在采集历史里的 run id（用于「查看详情」跳转定位）。 */
+  runId?: string | null;
+}
+
+export interface IngestReportSourceView {
+  id: string;
+  label: string;
+  kind: 'bridge' | 'mofang' | 'dsh' | 'custom' | 'adapter';
+  ok: boolean;
+  inserted: number;
+  rows: number;
+  skipped: boolean;
+  error?: string;
+}
+
+export interface IngestReportView {
+  totalInserted: number;
+  totalDuplicates: number;
+  totalBadLines: number;
+  sourceCount: number;
+  failed: number;
+  sources: IngestReportSourceView[];
+}
+
+/** 采集历史：一次采集（手动全部 / 手动单采 / 自动）。 */
+export type IngestTriggerTypeView = 'manual-all' | 'manual-one' | 'auto';
+export type IngestSourceStatusView = 'changed' | 'unchanged' | 'failed';
+
+export interface IngestRunView {
+  id: string;
+  started_at: string;
+  finished_at: string;
+  duration_ms: number;
+  trigger_type: IngestTriggerTypeView;
+  trigger_source: string | null;
+  ok: number;
+  error: string | null;
+  source_count: number;
+  inserted: number;
+  duplicates: number;
+  bad_lines: number;
+  failed: number;
+  ledger_total: number | null;
+  created_at: string;
+}
+
+export interface IngestRunSourceView {
+  id: number;
+  run_id: string;
+  source_id: string;
+  label: string;
+  kind: 'bridge' | 'mofang' | 'dsh' | 'custom' | 'adapter';
+  status: IngestSourceStatusView;
+  inserted: number;
+  rows: number;
+  skipped: number;
+  error: string | null;
+  created_at: string;
+}
+
+export interface IngestRunWithSourcesView extends IngestRunView {
+  sources: IngestRunSourceView[];
+}
+
+export interface IngestHistoryFilterView {
+  triggerType?: IngestTriggerTypeView | 'all';
+  status?: 'all' | 'changed' | 'failed' | 'unchanged';
+  search?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface IngestHistoryPageView {
+  rows: IngestRunView[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export interface StatsView {
@@ -182,6 +292,10 @@ export interface SourceView {
   id: string;
   label: string;
   kind: 'inbound' | 'adapter' | 'custom';
+  /** agent 形态：CLI 命令行 / 桌面端应用 / Web 版。 */
+  agentType?: 'cli' | 'desktop' | 'web';
+  /** CLI 类 Agent 的启动命令（桌面端/Web/通路为 undefined）。 */
+  startupCommand?: string;
   granularity: 'single' | 'daily' | 'delta';
   capabilities: string[];
   readOnly: true;
@@ -240,9 +354,11 @@ export interface SettingsView {
   defaultPricingMode: 'builtin' | 'missing';
   sourceNavLayout: 'left' | 'top';
   priceUnit: 'per1K' | 'per1M';
+  tokenNumberUnit: 'cn' | 'si';
+  /** day=到日；minute=到时分秒（历史值名保留兼容）。 */
   timePrecision: 'day' | 'minute';
   followCurrentTime: boolean;
-  ingestIntervalSec: 15 | 60 | 300;
+  ingestIntervalSec: 30 | 60 | 300;
   showLatency: boolean;
   colorSlots: Record<string, number | string>;
   calendarFollowWindow: boolean;
@@ -258,6 +374,16 @@ export interface SettingsView {
   keepRawPayload: boolean;
   /** 首启引导是否已完成。 */
   onboarded: boolean;
+  /** 成本展示币种：all=分币种并列 / CNY / USD / points。 */
+  costCurrency: 'all' | 'CNY' | 'USD' | 'points';
+  /** 采集历史自动清理开关（默认开）。 */
+  ingestHistoryAutoClean: boolean;
+  /** 采集历史保留天数（默认 30 天）。 */
+  ingestHistoryRetentionDays: number;
+  /** 缓存命中率口径：all=全部来源 / cached-only=仅上报过缓存的来源。 */
+  cacheHitRateMode: 'all' | 'cached-only';
+  /** Trae 临时缓存归档授权（默认 false）：同意后才启动归档器把临时缓存复制到 dataDir/trae-archive。 */
+  traeArchiveConsent: boolean;
   bounds: { default: number; min: number; max: number };
   lastCleanup: { at: string; removedEvents: number } | null;
   lastIngest: IngestStatusView | null;
@@ -343,6 +469,9 @@ const bridge = (window as unknown as { molens: {
   pricingImport: (input: { jsonText: string; strategy: 'skip' | 'overwrite' }) => Promise<PricingImportResultView>;
   /** 首次使用：一键导入墨镜自己的内置默认价目表（与「导入本地模板」同一条校验→预览→写入路径）。 */
   pricingImportDefaults: (input: { strategy: 'skip' | 'overwrite' }) => Promise<PricingImportResultView & { total?: number }>;
+  /** 重算历史成本：预览（只算不写）与执行（按当前费率表、以事件时间重算）。 */
+  pricingRecalcPreview: (days: number) => Promise<PricingRecalcSummaryView>;
+  pricingRecalc: (days: number) => Promise<PricingRecalcSummaryView>;
   ingestStatus: () => Promise<IngestStatusView | null>;
   sourceStates: () => Promise<Record<string, { status: 'collecting' | 'collected' | 'failed'; at: string; inserted: number; error?: string }>>;
   ingestSource: (id: string) => Promise<{ ok: boolean; inserted?: number; duplicates?: number; rows?: number; status?: string; at?: string; error?: string }>;
@@ -357,7 +486,7 @@ const bridge = (window as unknown as { molens: {
   sourcesDetailed: () => Promise<Array<{ id: string; label: string; paths: string[]; files: string[] }>>;
   sourcesSave: (doc: Record<string, unknown>) => Promise<SourceView[]>;
   settingsGet: () => Promise<SettingsView>;
-  settingsSave: (patch: Partial<Pick<SettingsView, 'retentionDays' | 'defaultPricingMode' | 'sourceNavLayout' | 'priceUnit' | 'timePrecision' | 'followCurrentTime' | 'ingestIntervalSec' | 'showLatency' | 'colorSlots' | 'calendarFollowWindow' | 'calendarIntensityMetric' | 'sourceSort' | 'sourceRailWidth' | 'closeBehavior' | 'uiScale' | 'healthDegradedThreshold' | 'keepRawPayload' | 'onboarded'>>) => Promise<SettingsView & { cleanup?: CleanupView }>;
+  settingsSave: (patch: Partial<Pick<SettingsView, 'retentionDays' | 'defaultPricingMode' | 'sourceNavLayout' | 'priceUnit' | 'tokenNumberUnit' | 'timePrecision' | 'followCurrentTime' | 'ingestIntervalSec' | 'showLatency' | 'colorSlots' | 'calendarFollowWindow' | 'calendarIntensityMetric' | 'sourceSort' | 'sourceRailWidth' | 'closeBehavior' | 'uiScale' | 'healthDegradedThreshold' | 'keepRawPayload' | 'onboarded' | 'costCurrency' | 'cacheHitRateMode' | 'traeArchiveConsent'>>) => Promise<SettingsView & { cleanup?: CleanupView }>;
   cleanupPreview: (retentionDays?: number) => Promise<CleanupPreviewView>;
   cleanup: () => Promise<CleanupView>;
   themeGet: () => Promise<'system' | 'light' | 'dark'>;
@@ -379,6 +508,16 @@ const bridge = (window as unknown as { molens: {
   notificationsRead: (id?: string) => Promise<NotificationPayloadView>;
   notificationsClear: () => Promise<NotificationPayloadView>;
   onNotificationsChanged: (listener: (payload: NotificationPayloadView) => void) => () => void;
+  /** 采集历史列表（分页 + 筛选）。 */
+  ingestHistory: (filter: IngestHistoryFilterView) => Promise<IngestHistoryPageView>;
+  /** 单次采集详情（含逐来源明细）。 */
+  ingestHistoryDetail: (id: string) => Promise<IngestRunWithSourcesView | null>;
+  /** 清理采集历史：保留最近 days 天，返回删除的 run 条数。 */
+  ingestHistoryClean: (days?: number) => Promise<{ ok: boolean; removed: number; days: number }>;
+  /** 运行日志（主进程关键事件）：目录/今天的文件、最近 N 行、在资源管理器里打开日志目录。 */
+  logsInfo: () => Promise<{ dir: string; file: string; bootAt: string; pid: number }>;
+  logsRecent: (lines: number) => Promise<string>;
+  logsOpen: () => Promise<{ ok: boolean; error?: string }>;
 } }).molens;
 
 export const molensApi = {
@@ -394,6 +533,8 @@ export const molensApi = {
   pricingValidate: (jsonText: string) => bridge.pricingValidate(jsonText),
   pricingImport: (input: { jsonText: string; strategy: 'skip' | 'overwrite' }) => bridge.pricingImport(clean(input)),
   pricingImportDefaults: (input: { strategy: 'skip' | 'overwrite' }) => bridge.pricingImportDefaults(clean(input)),
+  pricingRecalcPreview: (days: number) => bridge.pricingRecalcPreview(days),
+  pricingRecalc: (days: number) => bridge.pricingRecalc(days),
   ingestStatus: () => bridge.ingestStatus(),
   sourceStates: () => bridge.sourceStates(),
   ingestSource: (id: string) => bridge.ingestSource(id),
@@ -426,7 +567,13 @@ export const molensApi = {
   notificationsRead: (id?: string) => bridge.notificationsRead(id),
   notificationsClear: () => bridge.notificationsClear(),
   onNotificationsChanged: (listener: (payload: NotificationPayloadView) => void) => bridge.onNotificationsChanged(listener),
+  ingestHistory: (filter: IngestHistoryFilterView) => bridge.ingestHistory(clean(filter)),
+  ingestHistoryDetail: (id: string) => bridge.ingestHistoryDetail(id),
+  ingestHistoryClean: (days?: number) => bridge.ingestHistoryClean(days),
+  logsInfo: () => bridge.logsInfo(),
+  logsRecent: (lines: number) => bridge.logsRecent(lines),
+  logsOpen: () => bridge.logsOpen(),
 };
 
 // 展示格式化（百分比 / token / 延迟 / 金额）已拆到 format.ts，这里再导出保持既有 import 不变。
-export { fmtPercent, fmtTokens, fmtInt, fmtLatency, fmtTime, fmtCost } from './format.ts';
+export { fmtPercent, fmtTokens, fmtTokensCn, fmtTokensByUnit, fmtInt, fmtLatency, fmtTime, fmtCost, type TokenNumberUnit } from './format.ts';
