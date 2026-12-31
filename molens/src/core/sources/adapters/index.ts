@@ -10,18 +10,33 @@ import { cagentAdapter, marvisAdapter, lingmaAdapter, zcodeAdapter, qoderUsageAd
 import { makeSessionAdapter, JSONL_SPECS } from './session-specs.ts';
 import { qoderCnAdapter } from './qoder-cn.ts';
 import { xiaohuanxiongAdapter } from './xiaohuanxiong.ts';
+import { minimaxAdapter } from './minimax.ts';
+import { autoclawAdapter } from './autoclaw.ts';
+import { lingxiAdapter } from './lingxi.ts';
+import { piAdapter } from './pi.ts';
+import { iflowAdapter } from './iflow.ts';
+import { teleagentAdapter } from './teleagent.ts';
+import { traeAdapter } from './trae.ts';
+import { qianwenAdapter } from './qianwen.ts';
+import { devecoAdapter } from './deveco.ts';
 import type { SourceAdapter } from './types.ts';
 
 export const ADAPTERS: SourceAdapter[] = [
   workbuddyAdapter, claudeAdapter, codexAdapter, atomcodeAdapter, qoderUsageAdapter, qoderCnAdapter,
-  ...JSONL_SPECS.filter(s => s.id !== 'zcode').map(makeSessionAdapter),
+  // minimax / autoclaw 不走通用 session-spec：它们的 cacheRead 是**会话内累计值**，
+  // 需要换算成每次调用的增量（见 adapters/cumulative-cache.ts）
+  ...JSONL_SPECS.filter(s => s.id !== 'zcode' && s.id !== 'minimax' && s.id !== 'autoclaw' && s.id !== 'lingxi').map(makeSessionAdapter),
   cagentAdapter, marvisAdapter, lingmaAdapter, zcodeAdapter,
-  xiaohuanxiongAdapter,
+  xiaohuanxiongAdapter, minimaxAdapter, autoclawAdapter,
+  lingxiAdapter,
+  piAdapter, iflowAdapter, teleagentAdapter, traeAdapter, qianwenAdapter, devecoAdapter,
 ];
 export {
   workbuddyAdapter, claudeAdapter, codexAdapter, atomcodeAdapter, qoderUsageAdapter, qoderCnAdapter,
   cagentAdapter, marvisAdapter, lingmaAdapter, zcodeAdapter,
-  xiaohuanxiongAdapter,
+  xiaohuanxiongAdapter, minimaxAdapter, autoclawAdapter,
+  lingxiAdapter,
+  piAdapter, iflowAdapter, teleagentAdapter, traeAdapter, qianwenAdapter, devecoAdapter,
 };
 export { probeAdapters, type ProbeReport } from './probes.ts';
 export type { SourceAdapter, AdapterResult } from './types.ts';

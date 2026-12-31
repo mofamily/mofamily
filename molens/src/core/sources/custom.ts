@@ -20,6 +20,26 @@ export interface CustomIngestResult {
   perSource: Array<{ id: string; inserted: number; error?: string }>;
 }
 
+/**
+ * 自定义来源的失败原因翻成人话（2026-12-28）：
+ * 用户最常见的错是**填了一个目录**（本机实测两个自定义来源都是这样），
+ * 旧口径直接把 Node 的 `EISDIR: illegal operation on a directory, read` 甩给用户，
+ * 界面上只能看到「采集失败」四个字，看不出该改什么。
+ */
+function friendlyCustomError(error: unknown, config: CustomSourceConfig): string {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  if (code === 'EISDIR') {
+    return `「${config.label}」填的是一个目录；自定义来源目前只支持**单个 JSONL / JSON 文件**，请改成具体文件路径`;
+  }
+  if (code === 'ENOENT') {
+    return `「${config.label}」的文件不存在：${config.path}`;
+  }
+  if (code === 'EACCES' || code === 'EPERM') {
+    return `「${config.label}」的文件没有读取权限：${config.path}`;
+  }
+  return (error as Error)?.message ?? String(error);
+}
+
 function cursorFileOf(dataDir: string): string {
   return path.join(dataDir, 'custom-state.json');
 }
@@ -51,6 +71,8 @@ export async function ingestCustomSources(opts: {
   dataDir: string;
   ledger: Ledger;
   configs: CustomSourceConfig[];
+  /** 默认 true：清理不在本次 configs 里（已禁用/删除）的游标；单来源采集传 false，避免把其他来源的游标一起清掉。 */
+  pruneMissingCursors?: boolean;
 }): Promise<CustomIngestResult> {
   const result: CustomIngestResult = { sources: 0, inserted: 0, duplicates: 0, badLines: 0, errors: [], perSource: [] };
   const enabled = opts.configs.filter(c => c.enabled && c.path && c.format);
@@ -70,7 +92,10 @@ export async function ingestCustomSources(opts: {
         if (offset > bytes.length) offset = 0;
         const chunk = bytes.subarray(offset);
         const lastNewline = chunk.lastIndexOf(0x0a);
-        if (lastNewline < 0) continue; // 尾行未写完，等下一轮
+        if (lastNewline < 0) { // 尾行未写完，等下一轮（仍要记一条逐源结果，否则该来源本轮从逐源里消失）
+          result.perSource.push({ id: config.id, inserted: 0 });
+          continue;
+        }
         const extractor = config.adapterId ? SESSION_EXTRACTORS[config.adapterId] : undefined;
         const events: CallEvent[] = [];
         let suspicious = 0;
@@ -116,12 +141,14 @@ export async function ingestCustomSources(opts: {
         result.duplicates += written.duplicates;
       }
     } catch (error) {
-      result.errors.push({ id: config.id, error: (error as Error).message });
+      result.errors.push({ id: config.id, error: friendlyCustomError(error, config) });
     }
     result.perSource.push({ id: config.id, inserted: insertedHere });
   }
 
-  for (const key of Object.keys(cursor.files)) if (!present.has(key)) delete cursor.files[key];
+  if (opts.pruneMissingCursors !== false) {
+    for (const key of Object.keys(cursor.files)) if (!present.has(key)) delete cursor.files[key];
+  }
   await writeCursorState(cursorFileOf(opts.dataDir), cursor);
   return result;
 }

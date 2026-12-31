@@ -72,15 +72,16 @@ export async function probeAdapters(env: NodeJS.ProcessEnv = process.env): Promi
     paths: [qoderEquity, path.join(home, '.qoder', 'logs')],
     sampleKeys: qoderKeys,
     verdict: 'implemented',
-    note: '已实现只读诊断适配器：本机无 token 用量字段，不造 token 事件、不猜数',
+    note: '已实现精确 usage 适配器（chat_message.token_info，逐次请求 token；含缓存读/写与推理）',
   });
 
-  // AtomCode：datalog/data-*/*.jsonl
-  const atomRoot = path.join(home, '.atomcode', 'datalog');
+  // AtomCode：sessions/<项目哈希>/<sessionId>.events（新格式）；旧会话为 *.jsonl + *.meta
+  const atomRoot = path.join(home, '.atomcode', 'sessions');
   const dirs = await fs.readdir(atomRoot, { withFileTypes: true }).catch(() => []);
   let atomFile: string | null = null;
-  for (const d of dirs.filter(x => x.name.startsWith('bill-'))) {
-    atomFile = await firstFileIn(path.join(atomRoot, d.name), n => n.endsWith('.jsonl'));
+  for (const d of dirs.filter(x => x.isDirectory())) {
+    const dir = path.join(atomRoot, d.name);
+    atomFile = await firstFileIn(dir, n => n.endsWith('.events')) ?? await firstFileIn(dir, n => n.endsWith('.jsonl'));
     if (atomFile) break;
   }
   reports.push({
@@ -88,7 +89,23 @@ export async function probeAdapters(env: NodeJS.ProcessEnv = process.env): Promi
     paths: [atomRoot],
     sampleKeys: atomFile ? await sampleJsonKeys(atomFile) : [],
     verdict: atomFile ? 'implemented' : 'ready',
-    note: atomFile ? '已实现 estimated_tokens 估算差额适配器（非精确 API usage，已如实标注）' : '已实现适配器；本机暂无 bill-*/*.jsonl',
+    note: atomFile ? '已实现精确 usage 适配器（.events 每轮 usage.prompt/completion/cached；旧会话 .meta turn_stats + .jsonl）' : '已实现适配器；本机暂无 sessions/*/*.events 或 *.jsonl',
+  });
+
+  // TeleAgent：Electron 应用，userData 在 ~/.local/share/TeleAgent，库在 users/<owner>/teleagent.db
+  const teleUsers = path.join(home, '.local', 'share', 'TeleAgent', 'users');
+  const teleDirs = await fs.readdir(teleUsers, { withFileTypes: true }).catch(() => []);
+  let teleDb: string | null = null;
+  for (const d of teleDirs.filter(x => x.isDirectory())) {
+    const candidate = path.join(teleUsers, d.name, 'teleagent.db');
+    if (await fs.stat(candidate).then(s => s.isFile()).catch(() => false)) { teleDb = candidate; break; }
+  }
+  reports.push({
+    id: 'teleagent', label: 'TeleAgent', found: Boolean(teleDb),
+    paths: [teleUsers],
+    sampleKeys: [],
+    verdict: teleDb ? 'implemented' : 'ready',
+    note: teleDb ? '已实现精确 usage 适配器（message 表 assistant 行 tokens：input 已含 cache.read、output 含 reasoning；WAL 帧合并读取）' : '已实现适配器；本机暂无 users/*/teleagent.db',
   });
 
   return reports;

@@ -31,6 +31,8 @@ export interface AdapterReadResult {
    * 数据不会重复（幂等键是内容 hash），但用户需要知道「为什么又扫了一遍」。
    */
   pathsChanged?: boolean;
+  /** 有文件因「疑似协议不匹配且零产出」暂停推进游标 ⇒ 主进程不得记源指纹（否则下轮被门控跳过、永不重试）。 */
+  stalled?: boolean;
 }
 
 /** 一轮采集后每款适配器的回显（主进程合并入账后回摊）。 */
@@ -42,6 +44,8 @@ export interface AdapterResult {
   inserted: number;
   duplicates: number;
   rows: number;
+  /** 这一轮被指纹门控跳过（源没变化，没读文件）——采集报告用它显示「无变化（跳过读取）」而不是「新增 0 条」。 */
+  skipped?: boolean;
 }
 
 export interface SourceAdapter {

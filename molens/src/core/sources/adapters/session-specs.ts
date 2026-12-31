@@ -6,7 +6,7 @@ import path from 'node:path';
 import type { CallEvent } from '@mofamily/kernel';
 import type { SourceAdapter, AdapterReadResult } from './types.ts';
 import { fingerprintOfFiles } from './fingerprint.ts';
-import { readJsonlIncremental } from './jsonl-cursor.ts';
+import { readJsonlIncremental, looksLikeUsageLine } from './jsonl-cursor.ts';
 
 export interface SessionSpec {
   id: string;
@@ -109,13 +109,14 @@ export function makeSessionAdapter(spec: SessionSpec): SourceAdapter {
         files,
         stateFile,
         parse: (row, _line, file) => spec.extract(row, file),
-        // 会话文件里 user/tool/元数据行本来就该跳过：只有「是 JSON 对象却没解析出事件」才算可疑
-        isSuspicious: (_line, parsed) => parsed !== null,
+        // 会话文件里 user/tool/元数据行本来就该跳过：只有「带 usage 类字段、却连数值型 token 都没有」才算可疑
+        // （以前写成 parsed !== null ⇒ 所有 JSON 行都判可疑 ⇒ 纯非用量文件永远零产出、游标停在 0）。
+        isSuspicious: (line, parsed) => looksLikeUsageLine(line, parsed),
       });
       // 第一段只读：游标快照交主进程，入账成功后才落盘
       return {
         ok: true, emitted: read.events.length, rows: read.rows,
-        events: read.events, state: read.state, pathsChanged: read.pathsChanged,
+        events: read.events, state: read.state, pathsChanged: read.pathsChanged, stalled: read.stalled,
       };
     },
   };
@@ -152,6 +153,12 @@ export const QWEN_SPEC: SessionSpec = {
   match: f => f.endsWith('.jsonl'),
   extract(row) {
     const u = findDict(row, k => k === 'token_usage' || k === 'usage' || k.includes('token_count') && k.endsWith('count'));
+    // 实测（2026-12-28）：qwen-code 的用量行是平铺字段（systemPayload 里的 `qwen-code.api_response`：
+    // input_token_count / output_token_count / cached_content_token_count / thoughts_token_count / duration_ms /
+    // model / prompt_id），**没有任何字典包着它们** ⇒ findDict 恒为 null。
+    // 以前 input/output/model/latency 靠下面的 findScalar 兜住了，但 cacheRead / reasoning 只读 u ⇒ 永远是 null
+    // （账本里 qwen 367 条 tcr 全 0，而实测 195 行有缓存命中、合计 11,654,457）⇒ 这里同样补上 findScalar。
+    // 注：u 仍保持原样（prompt_id 不参与去重键）⇒ dedupeKey 不变，重采不会造重复行。
     const input = num(u?.input_token_count) ?? num(findScalar(row, k => k === 'input_token_count'));
     const output = num(u?.output_token_count) ?? num(findScalar(row, k => k === 'output_token_count'));
     const time = iso(row.timestamp) ?? iso(findScalar(row, k => k === 'timestamp'));
@@ -161,7 +168,8 @@ export const QWEN_SPEC: SessionSpec = {
     const id = String(u?.prompt_id ?? row.uuid ?? `${time}:${model}:${input}:${output}`);
     return buildEvent({
       spec: QWEN_SPEC, model, time, input, output,
-      cacheRead: num(u?.cached_content_token_count), reasoning: num(u?.thoughts_token_count),
+      cacheRead: num(u?.cached_content_token_count) ?? num(findScalar(row, k => k === 'cached_content_token_count')),
+      reasoning: num(u?.thoughts_token_count) ?? num(findScalar(row, k => k === 'thoughts_token_count')),
       latencyMs: latency, sessionId: typeof row.sessionId === 'string' ? row.sessionId : null,
       dedupe: id, raw: row,
     });
@@ -193,6 +201,9 @@ export const ZCODE_SPEC: SessionSpec = {
 };
 
 export const MINIMAX_SPEC: SessionSpec = {
+  // ⚠️ 这个 spec 只作**自定义来源的行解析模板**（SESSION_EXTRACTORS）用；
+  // MiniMax 本体的适配器是 adapters/minimax.ts（独立实现）——因为它上报的 cacheRead 是**会话内累计值**，
+  // 通用 spec 按行直存会把缓存读重复计几十到几百倍（实测比值中位数 254）。
   id: 'minimax', label: 'MiniMax Code', capabilities: ['cacheTokens', 'backfill'],
   roots: (env) => [path.join(HOME(env), '.minimax', 'v2', 'sessions')],
   match: f => f.endsWith('messages.jsonl'),
