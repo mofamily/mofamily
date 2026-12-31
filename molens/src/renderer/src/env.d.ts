@@ -6,3 +6,9 @@ declare module '*.vue' {
   const component: DefineComponent<Record<string, never>, Record<string, never>, any>;
   export default component;
 }
+
+// Vite 静态资源原始文本导入（免责声明/文档随安装包内置，不依赖开发机路径）
+declare module '*?raw' {
+  const content: string;
+  export default content;
+}

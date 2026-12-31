@@ -9,6 +9,9 @@ import { NBadge, NButton, NDrawer, NDrawerContent, NEmpty, NScrollbar, NTag } fr
 import { molensApi, type NotificationView } from '../api.ts';
 
 const open = ref(false);
+/** 相对时间的「现在」：每 30s 走一格，抽屉里的「刚刚 / N 分钟前」才会随时间刷新。 */
+const nowTick = ref(Date.now());
+let tickTimer: number | null = null;
 const list = ref<NotificationView[]>([]);
 const unread = ref(0);
 let stopBridge: (() => void) | undefined;
@@ -57,10 +60,12 @@ onMounted(() => {
   stopBridge = molensApi.onNotificationsChanged(applyPush);
   void refresh();
   startSafetyPoll();
+  tickTimer = window.setInterval(() => { nowTick.value = Date.now(); }, 30_000);
 });
 onUnmounted(() => {
   stopSafetyPoll();
   stopBridge?.();
+  if (tickTimer !== null) { window.clearInterval(tickTimer); tickTimer = null; }
 });
 
 // 打开抽屉时再拉一次：抽屉里的历史永远以主进程落库那份为准（可能比内存新）。
@@ -94,7 +99,7 @@ const KIND_LABEL: Record<NotificationView['kind'], string> = {
 function relativeTime(iso: string): string {
   const t = Date.parse(iso);
   if (Number.isNaN(t)) return '—';
-  const diff = Date.now() - t;
+  const diff = nowTick.value - t;
   if (diff < 60_000) return '刚刚';
   if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
   if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;

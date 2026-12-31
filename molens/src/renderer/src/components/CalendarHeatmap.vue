@@ -12,6 +12,7 @@ import {
   sourceColorVar, sourceBadge, ensureColorSlots, intensityOpacity, intensityTextVar, OTHER_SLOT,
 } from '../../../core/source-colors.ts';
 import { sourceLabel } from '../../../core/source-labels.ts';
+import { costText, costValueOf, dominantCurrency, type CostCurrencyChoice } from '../cost.ts';
 
 const props = defineProps<{
   year: number;
@@ -27,6 +28,8 @@ const emit = defineEmits<{
   (e: 'select-day', day: string): void;
   (e: 'update:month', year: number, month: number): void;
   (e: 'select-range', from: string, to: string): void;
+  /** 只切换日历查看的月份（「N 次」按钮），不改主筛选；要按该月筛选请用年月控件，或选中区间后点「应用到主筛选」。 */
+  (e: 'zoom-month', month: number): void;
 }>();
 const f = inject('usageFilter') as ReturnType<typeof useUsageFilter>;
 
@@ -47,6 +50,14 @@ const slots = computed(() => f.settings.value?.colorSlots ?? {});
 const colorOf = (id: string) => sourceColorVar(id, slots.value);
 const badgeOf = (id: string) => sourceBadge(id);
 const calendarMetric = computed(() => f.settings.value?.calendarIntensityMetric ?? 'tokens');
+const costChoice = computed<CostCurrencyChoice>(() => f.settings.value?.costCurrency ?? 'all');
+/** 图表纵轴/柱高用的成本数：选定币种优先；「分币种并列」时取金额最大的主币种（不同币种绝不相加）。 */
+function costNumber(byCurrency: Record<string, number> | undefined): number {
+  const picked = costValueOf(byCurrency, costChoice.value);
+  if (picked !== null) return picked;
+  const dom = dominantCurrency(byCurrency);
+  return dom && byCurrency ? (byCurrency[dom] ?? 0) : 0;
+}
 const followWindow = computed(() => f.settings.value?.calendarFollowWindow === true);
 
 function sourceSlotOf(id: string): number {
@@ -56,10 +67,11 @@ function sourceSlotOf(id: string): number {
   return idx >= 0 ? idx + 1 : OTHER_SLOT;
 }
 
-/** 计量口径：兼容两种行形状——按日聚合（tokensIn/tokensOut）与按来源聚合（tokens 合计）。 */
-const metricOfRow = (r: { calls: number; tokens?: number; tokensIn?: number; tokensOut?: number; costTotal?: number }) =>
+/** 计量口径：兼容两种行形状——按日聚合（tokensIn/tokensOut）与按来源聚合（tokens 合计）。
+ *  成本按用户选择的币种取数（多币种绝不合并；分币种并列时取主币种）。 */
+const metricOfRow = (r: { calls: number; tokens?: number; tokensIn?: number; tokensOut?: number; costTotal?: number; costByCurrency?: Record<string, number> }) =>
   calendarMetric.value === 'tokens' ? (r.tokens ?? ((r.tokensIn ?? 0) + (r.tokensOut ?? 0)))
-    : calendarMetric.value === 'cost' ? (r.costTotal ?? 0) : r.calls;
+    : calendarMetric.value === 'cost' ? (r.costByCurrency ? costNumber(r.costByCurrency) : (r.costTotal ?? 0)) : r.calls;
 
 const metricOfDay = (d: DimAggregateView) => metricOfRow(d);
 
@@ -88,14 +100,15 @@ const dayMap = computed(() => {
   for (const d of yearSummary.value?.byDay ?? []) map.set(d.key, d);
   return map;
 });
-const maxCalls = computed(() => Math.max(1, ...(yearSummary.value?.byDay.map(d => d.calls) ?? [1])));
-function level(calls: number): number {
-  if (!calls) return 0;
-  const ratio = calls / maxCalls.value;
+// 年度总览的格子热度与月视图同口径（tokens / calls / cost 跟随「强度按…」设置）
+const maxMetric = computed(() => Math.max(1, ...(yearSummary.value?.byDay.map(d => metricOfDay(d)) ?? [1])));
+function level(value: number): number {
+  if (!value) return 0;
+  const ratio = value / maxMetric.value;
   return ratio > 0.66 ? 3 : ratio > 0.33 ? 2 : 1;
 }
 
-interface MonthCell { day: string; calls: number; tokens: number; bySource: Array<{ key: string; calls: number; tokens: number; costTotal: number }> }
+interface MonthCell { day: string; calls: number; tokens: number; metric: number; bySource: Array<{ key: string; calls: number; tokens: number; costTotal: number }> }
 interface MonthBlock { month: number; label: string; total: number; cells: Array<MonthCell | null> }
 
 const months = computed<MonthBlock[]>(() => {
@@ -113,9 +126,9 @@ const months = computed<MonthBlock[]>(() => {
       const row = dayMap.value.get(key);
       const calls = row?.calls ?? 0;
       total += calls;
-      cells.push({ day: key, calls, tokens: (row?.tokensIn ?? 0) + (row?.tokensOut ?? 0),
+      cells.push({ day: key, calls, tokens: (row?.tokensIn ?? 0) + (row?.tokensOut ?? 0), metric: row ? metricOfDay(row) : 0,
         bySource: (row?.bySource ?? []).map(s => ({ key: s.key, calls: s.calls,
-          tokens: s.tokensIn + s.tokensOut, costTotal: s.costTotal })) });
+          tokens: s.tokensIn + s.tokensOut, costTotal: costNumber(s.costByCurrency) })) });
     }
     blocks.push({ month: m, label: `${props.year}-${pad(m)}`, total, cells });
   }
@@ -133,7 +146,7 @@ function sourcesOfDay(day: string) {
   const row = dayMap.value.get(day);
   if (!row?.bySource?.length) return [];
   return row.bySource.map(s => ({
-    key: s.key, calls: s.calls, tokens: s.tokensIn + s.tokensOut, costTotal: s.costTotal,
+    key: s.key, calls: s.calls, tokens: s.tokensIn + s.tokensOut, costTotal: costNumber(s.costByCurrency),
     color: colorOf(s.key), badge: badgeOf(s.key), slot: sourceSlotOf(s.key),
   })).sort((a, b) => a.slot - b.slot);
 }
@@ -159,8 +172,11 @@ const legendSources = computed(() => props.year && Object.keys(slots.value).leng
 
 function inWindow(day: string): boolean {
   if (!followWindow.value) return true;
-  if (props.winFrom && day < props.winFrom) return false;
-  if (props.winTo && day > props.winTo) return false;
+  // 窗口边界可能带时分秒（如 2026-12-29T00:00:00 / 10:45:03）；日历按自然日比较，统一截到日期位
+  const from = props.winFrom?.slice(0, 10);
+  const to = props.winTo?.slice(0, 10);
+  if (from && day < from) return false;
+  if (to && day > to) return false;
   return true;
 }
 function cellBgBySource(day: string): Record<string, string> {
@@ -193,11 +209,11 @@ function dayMatrix(day: string): { cells: SubCell[]; isSingle: boolean; isQuad: 
   return { cells: cells.slice(0, 9), isSingle: src.length <= 1, isQuad: src.length > 1 && src.length <= 4 };
 }
 
-function showTip(event: MouseEvent, day: string, metric: 'tokens' | 'calls' | 'cost' = 'tokens'): void {
+function showTip(event: MouseEvent, day: string, metric: 'tokens' | 'calls' | 'cost' = calendarMetric.value): void {
   const row = dayMap.value.get(day);
   if (!row) return;
   const total = metric === 'calls' ? `${row.calls} 次`
-    : metric === 'cost' ? fmtCost(row.costTotal)
+    : metric === 'cost' ? costText(row.costByCurrency, costChoice.value)
       : `${fmtTokens(row.tokensIn + row.tokensOut)} Tokens`;
   hoverTip.value = {
     x: Math.min(event.clientX + 14, window.innerWidth - 270),
@@ -219,8 +235,9 @@ function onDayClick(day: string, event: MouseEvent): void {
 const rangeRows = computed(() => {
   if (!selectedRange.value || !yearSummary.value) return [];
   const [from, to] = selectedRange.value;
-  return yearSummary.value.byDay.filter(d => d.key >= from && d.key <= to).slice(0, 90)
-    .map(d => ({ key: d.key, calls: d.calls, tokens: d.tokensIn + d.tokensOut, cost: d.costTotal,
+  // 不再静默截断 90 天：区间汇总与图表覆盖同一批日期（超过 90 天走折线图）
+  return yearSummary.value.byDay.filter(d => d.key >= from && d.key <= to)
+    .map(d => ({ key: d.key, calls: d.calls, tokens: d.tokensIn + d.tokensOut, cost: costNumber(d.costByCurrency),
       bySource: d.bySource ?? [] }));
 });
 const useLineChart = computed(() => rangeRows.value.length > 16);
@@ -263,7 +280,7 @@ const rangeSources = computed(() => {
   const map = new Map<string, { key: string; tokens: number; calls: number; cost: number }>();
   for (const r of rangeRows.value) for (const s of r.bySource) {
     const cur = map.get(s.key) ?? { key: s.key, tokens: 0, calls: 0, cost: 0 };
-    cur.tokens += s.tokensIn + s.tokensOut; cur.calls += s.calls; cur.cost += s.costTotal; map.set(s.key, cur);
+    cur.tokens += s.tokensIn + s.tokensOut; cur.calls += s.calls; cur.cost += costNumber(s.costByCurrency); map.set(s.key, cur);
   }
   const list = [...map.values()].sort((a, b) => sourceSlotOf(a.key) - sourceSlotOf(b.key))
     .map(s => ({ ...s, value: metricOfSource({ calls: s.calls, tokensIn: s.tokens, tokensOut: 0, costTotal: s.cost }),
@@ -275,9 +292,11 @@ const rangeSummary = computed(() => {
   if (!selectedRange.value || !yearSummary.value) return null;
   const [from, to] = selectedRange.value;
   const rows = yearSummary.value.byDay.filter(d => d.key >= from && d.key <= to);
+  const costByCurrency: Record<string, number> = {};
+  for (const r of rows) for (const [cur, v] of Object.entries(r.costByCurrency ?? {})) costByCurrency[cur] = (costByCurrency[cur] ?? 0) + v;
   return { from, to, days: rows.length, calls: rows.reduce((s, r) => s + r.calls, 0),
     tokens: rows.reduce((s, r) => s + r.tokensIn + r.tokensOut, 0),
-    cost: rows.reduce((s, r) => s + r.costTotal, 0), cache: rows.reduce((s, r) => s + r.cacheTokens, 0) };
+    costByCurrency, cache: rows.reduce((s, r) => s + r.cacheTokens, 0) };
 });
 const lineX = (i: number) => rangeRows.value.length <= 1 ? 500 : 20 + (i / (rangeRows.value.length - 1)) * 960;
 const axisLabels = computed(() => {
@@ -293,7 +312,7 @@ const lineSeries = computed(() => {
   const keys = new Set(rangeSources.value.filter(s => s.key !== '__other__').map(s => s.key));
   const list = rangeSources.value.length
     ? [...rangeSources.value.map(s => ({ key: s.key, label: s.label, color: s.color, badge: s.badge })),
-      ...(keys.size < OTHER_SLOT - 1 ? [] : [{ key: '__other__', label: '其他', color: colorOf('__other__'), badge: 'O' }])]
+      ...(keys.size <= OTHER_SLOT - 1 ? [] : [{ key: '__other__', label: '其他', color: colorOf('__other__'), badge: 'O' }])]
     : [{ key: '__other__', label: '其他', color: colorOf('__other__'), badge: 'O' }];
   return list.map(s => ({
     ...s,
@@ -360,6 +379,10 @@ const matrixRows = computed(() => {
 
 const monthValue = computed(() => new Date(props.year, props.month - 1, 1).getTime());
 const yearValue = computed(() => new Date(props.year, 0, 1).getTime());
+/** 年份范围：账本覆盖区间（MIN_YEAR–今年）。naive-ui 的 month/year 面板默认 yearRange 是 [1901, 2100]，
+ *  年份列表是虚拟滚动 ⇒ 不限制的话 2026 下面还会滚出 2027~2100（用户反馈「12 月之后还有一堆滚动条」）。
+ *  注意 naive-ui 的 yearArray 用 `range[1] - range[0]` 做循环次数（上界不含）⇒ 上界要 +1 才包含今年。 */
+const yearRange = computed<[number, number]>(() => [MIN_YEAR, MAX_YEAR + 1]);
 /** 年份控件只允许账本覆盖范围（2022–今年），避免选到必然空的远古/未来年份。 */
 function yearDisabled(ts: number): boolean {
   const y = new Date(ts).getFullYear();
@@ -404,7 +427,8 @@ function switchView(v: typeof view.value, month?: number): void {
         <NButton size="tiny" quaternary :type="view === 'month' ? 'primary' : 'default'" @click="switchView('month')">按月放大</NButton>
         <NButton size="tiny" quaternary :type="view === 'matrix' ? 'primary' : 'default'" @click="switchView('matrix')">来源矩阵</NButton>
         <NDatePicker type="year" size="small" :value="yearValue" format="yyyy 年"
-          :clearable="false" :is-date-disabled="yearDisabled" style="width: 112px" @update:value="pickYear" />
+          :year-range="yearRange" :clearable="false" :is-date-disabled="yearDisabled"
+          style="width: 112px" @update:value="pickYear" />
       </div>
     </div>
 
@@ -421,7 +445,7 @@ function switchView(v: typeof view.value, month?: number): void {
         <div v-if="b" class="month-block">
           <div class="month-head">
             <span class="mono">{{ b.label }}</span>
-            <NButton size="tiny" quaternary @click="switchView('month', b.month)">{{ b.total }} 次</NButton>
+            <NButton size="tiny" quaternary title="点击按月放大（只切换日历视图，不改主筛选）" @click="switchView('month'); emit('zoom-month', b.month)">{{ b.total }} 次</NButton>
           </div>
           <div class="month-dots">
             <span v-for="s in monthTopSources(b.month, 5)" :key="s.key" class="mini-dot"
@@ -430,7 +454,8 @@ function switchView(v: typeof view.value, month?: number): void {
           <div class="weekdays"><span v-for="w in ['一','二','三','四','五','六','日']" :key="w">{{ w }}</span></div>
           <div class="week-grid">
             <div v-for="(cell, idx) in b.cells" :key="cell?.day ?? `blank-${idx}`"
-              class="day-cell" :class="[`lv-${level(cell?.calls ?? 0)}`, cell?.calls ? 'has-data' : '', cell && !inWindow(cell.day) ? 'out-window' : '']"
+              :data-day="cell?.day ?? ''"
+              class="day-cell" :class="[`lv-${level(cell?.metric ?? 0)}`, cell?.calls ? 'has-data' : '', cell && !inWindow(cell.day) ? 'out-window' : '']"
               :style="cell && props.source && cell.calls ? cellBgBySource(cell.day) : undefined"
               @mousemove="cell && showTip($event, cell.day)" @mouseleave="hideTip"
               @click="cell && onDayClick(cell.day, $event)">
@@ -450,6 +475,7 @@ function switchView(v: typeof view.value, month?: number): void {
     <div v-else-if="view === 'month'" class="month-detail">
       <div class="detail-toolbar">
         <NDatePicker type="month" size="small" :value="monthValue" format="yyyy-MM" :update-value-on-close="true"
+          :year-range="yearRange"
           :clearable="false" :is-date-disabled="monthDisabled" style="width: 122px" @update:value="pickMonth" />
         <span class="note">固定席位 · 强度按{{ calendarMetric === 'tokens' ? 'Tokens' : calendarMetric === 'cost' ? '成本' : '调用' }}（4 档）</span>
         <div class="metric-switch">
@@ -495,6 +521,7 @@ function switchView(v: typeof view.value, month?: number): void {
     <div v-else class="matrix-view">
       <div class="detail-toolbar">
         <NDatePicker type="month" size="small" :value="monthValue" format="yyyy-MM" :update-value-on-close="true"
+          :year-range="yearRange"
           :clearable="false" :is-date-disabled="monthDisabled" style="width: 122px" @update:value="pickMonth" />
         <span class="note">来源行 × 日期列 · 强度按{{ calendarMetric === 'tokens' ? 'Tokens' : calendarMetric === 'cost' ? '成本' : '调用' }}</span>
       </div>
@@ -520,7 +547,7 @@ function switchView(v: typeof view.value, month?: number): void {
     <div v-if="rangeSummary" class="range-summary">
       <div class="range-info">
         <b>{{ rangeSummary.from === rangeSummary.to ? rangeSummary.from : `${rangeSummary.from} ~ ${rangeSummary.to}` }}</b>
-        <span>调用 {{ rangeSummary.calls }} · Tokens {{ fmtTokens(rangeSummary.tokens) }} · 缓存 {{ fmtTokens(rangeSummary.cache) }} · 成本 {{ rangeSummary.cost ? fmtCost(rangeSummary.cost) : '—' }}</span>
+        <span>调用 {{ rangeSummary.calls }} · Tokens {{ fmtTokens(rangeSummary.tokens) }} · 缓存 {{ fmtTokens(rangeSummary.cache) }} · 成本 {{ costText(rangeSummary.costByCurrency, costChoice) }}</span>
         <span class="range-top">
           <span v-for="s in rangeSources" :key="s.key" class="mini-dot" :style="{ background: s.color }"
             :title="`${s.label} · ${s.calls} 次 · ${fmtTokens(s.tokens)}`">{{ s.badge }}</span>
@@ -687,9 +714,13 @@ function switchView(v: typeof view.value, month?: number): void {
 .heatmap-view .sub-cell.more-cell { border: 1px dashed var(--border); }
 .heatmap-view .zoom-cell-foot { display: flex; gap: 3px; min-height: 13px; }
 .heatmap-view .matrix-scroll { max-height: 440px; overflow: auto; }
-.heatmap-view .matrix-table { border-collapse: collapse; font-size: 11px; width: 100%; }
+/* 表格宽度用 auto（不铺满）：日期列是 22px 固定宽，width:100% 会把空白全摊进列间，最大化时特别宽 */
+.heatmap-view .matrix-table { border-collapse: collapse; font-size: 11px; width: auto; }
 .heatmap-view .matrix-table th, .heatmap-view .matrix-table td { border: 1px solid var(--border-soft); padding: 2px; }
-.heatmap-view .matrix-name { position: sticky; left: 0; background: var(--panel2); white-space: nowrap; padding-right: 8px; z-index: 1; }
+/* 左侧「软件」列固定：固定宽度 + sticky（否则文字长短会让列宽跳动，sticky 也会抖） */
+.heatmap-view .matrix-name { position: sticky; left: 0; background: var(--panel2); white-space: nowrap; padding-right: 8px; z-index: 2;
+  min-width: 132px; max-width: 132px; overflow: hidden; text-overflow: ellipsis; }
+.heatmap-view .matrix-table thead .matrix-name { z-index: 3; }
 .heatmap-view .matrix-day { width: 22px; text-align: center; color: var(--muted); }
 .heatmap-view .matrix-cell { width: 22px; height: 18px; }
 .heatmap-view .range-summary { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; padding: 10px 12px;
