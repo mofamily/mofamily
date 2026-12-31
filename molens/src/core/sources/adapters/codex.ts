@@ -9,7 +9,7 @@ import type { CallEvent } from '@mofamily/kernel';
 import type { SourceAdapter, AdapterReadResult } from './types.ts';
 import { homeOf, appDataOf } from '../env-paths.ts';
 import { fingerprintOfFiles } from './fingerprint.ts';
-import { readJsonlIncremental } from './jsonl-cursor.ts';
+import { readJsonlIncremental, looksLikeUsageLine } from './jsonl-cursor.ts';
 
 /** 定位 Codex 会话目录（CODEX_DATA_DIR 覆盖优先，否则 ~/.codex/sessions）。 */
 export function locateCodexSessions(env: NodeJS.ProcessEnv = process.env, home: string = homeOf(env)): string {
@@ -75,12 +75,12 @@ export const codexAdapter: SourceAdapter = {
       files,
       stateFile,
       parse: (row, line) => parseLine(row, line),
-      isSuspicious: line => line.startsWith('{'),
+      isSuspicious: (line, parsed) => looksLikeUsageLine(line, parsed),
     });
     // 第一段只读：事件与游标快照交主进程，入账成功后才落盘
     return {
       ok: true, emitted: read.events.length, rows: read.rows,
-      events: read.events, state: read.state, pathsChanged: read.pathsChanged,
+      events: read.events, state: read.state, pathsChanged: read.pathsChanged, stalled: read.stalled,
     };
   },
 };

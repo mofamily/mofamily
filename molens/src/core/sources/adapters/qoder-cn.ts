@@ -10,7 +10,8 @@ import path from 'node:path';
 import type { CallEvent } from '@mofamily/kernel';
 import type { SourceAdapter, AdapterReadResult } from './types.ts';
 import { homeOf } from '../env-paths.ts';
-import { readJsonlIncremental } from './jsonl-cursor.ts';
+import { readJsonlIncremental, looksLikeUsageLine } from './jsonl-cursor.ts';
+import { fingerprintOfFiles } from './fingerprint.ts';
 
 /** QoderWork CN 会话目录标记：同一 projects 根下，靠目录名区分。 */
 const QODERWORK_MARK = 'qoderworkcn-workspace';
@@ -93,6 +94,12 @@ export const qoderCnAdapter: SourceAdapter = {
     const dir = locateQoderCnProjects(env);
     return (await fs.stat(dir).catch(() => null))?.isDirectory() ? dir : null;
   },
+  /** 源指纹：会话文件集合的 mtime+size 哈希（文件没变就跳过读取）。 */
+  async fingerprint({ env = process.env }): Promise<string | null> {
+    const root = locateQoderCnProjects(env);
+    const files = (await listFiles(root)).filter(file => !file.toLowerCase().includes(QODERWORK_MARK));
+    return fingerprintOfFiles(files);
+  },
   async read({ stateFile, env = process.env }): Promise<AdapterReadResult> {
     const root = locateQoderCnProjects(env);
     const files = (await listFiles(root)).filter(file => !file.toLowerCase().includes(QODERWORK_MARK));
@@ -100,14 +107,15 @@ export const qoderCnAdapter: SourceAdapter = {
       files,
       stateFile,
       parse: (row, _line, file) => parseQoderCnLine(row, file),
-      // 只有「看着像 assistant 却解析不出」才视为协议可疑；user/tool 行本来就该跳过
-      isSuspicious: line => line.includes('"type":"assistant"'),
+      // 只有「assistant 行里带 usage 字段、却解析不出事件」才视为协议可疑；
+      // 没有 usage 的 assistant 行（纯文本回复）本来就该跳过，否则该文件游标永远停在 0。
+      isSuspicious: (line, parsed) => line.includes('"type":"assistant"') && looksLikeUsageLine(line, parsed),
       countBadLinesInRows: true,   // 历史口径：rows = 文件数 + 坏行数
     });
     // 第一段只读：事件与游标快照交主进程，入账成功后才落盘
     return {
       ok: true, emitted: read.events.length, rows: read.rows,
-      events: read.events, state: read.state, pathsChanged: read.pathsChanged,
+      events: read.events, state: read.state, pathsChanged: read.pathsChanged, stalled: read.stalled,
     };
   },
 };

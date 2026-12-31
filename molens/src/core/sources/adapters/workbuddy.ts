@@ -8,7 +8,7 @@ import path from 'node:path';
 import type { CallEvent } from '@mofamily/kernel';
 import type { SourceAdapter, AdapterReadResult } from './types.ts';
 import { fingerprintOfFiles } from './fingerprint.ts';
-import { readJsonlIncremental } from './jsonl-cursor.ts';
+import { readJsonlIncremental, looksLikeUsageLine } from './jsonl-cursor.ts';
 
 import { homeOf } from '../env-paths.ts';
 /** 定位 WorkBuddy 会话目录（WORKBUDDY_DATA_DIR 覆盖优先，否则 ~/.workbuddy/projects）。 */
@@ -37,8 +37,21 @@ function isoOf(v: unknown): string | null {
   return null;
 }
 
+/** 从文件路径推断 sessionId：subagents 行的 raw 不带 sessionId（上游只在 message 行写），但父目录就是会话 id；主会话文件则是文件名本身。 */
+function sessionIdOfPath(file: string): string | null {
+  const parts = file.replace(/\\/g, '/').split('/');
+  const idx = parts.lastIndexOf('subagents');
+  if (idx > 0) {
+    const dir = parts[idx - 1];
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(dir)) return dir;
+  }
+  const base = parts[parts.length - 1]?.replace(/\.jsonl$/i, '') ?? '';
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(base)) return base;
+  return null;
+}
+
 /** 单行解析：`providerData.rawUsage`（或回退 `message.usage`）→ 事件。 */
-function parseLine(raw: Record<string, unknown>, line: string): CallEvent | null {
+function parseLine(raw: Record<string, unknown>, line: string, file = ''): CallEvent | null {
   const provider = raw.providerData && typeof raw.providerData === 'object'
     ? raw.providerData as Record<string, unknown> : null;
   const message = raw.message && typeof raw.message === 'object' ? raw.message as Record<string, unknown> : null;
@@ -53,13 +66,16 @@ function parseLine(raw: Record<string, unknown>, line: string): CallEvent | null
   const detailsOut = u.completion_tokens_details as Record<string, unknown> | undefined;
   const model = String(provider?.model ?? provider?.modelId ?? message?.model ?? 'unknown');
   const id = String(raw.id ?? raw.callId ?? `${time}:${model}:${input}:${output}`);
+  const sessionId = typeof raw.sessionId === 'string' && raw.sessionId
+    ? raw.sessionId : sessionIdOfPath(file);
   return {
     software: 'workbuddy', model, upstream: 'workbuddy', source: 'workbuddy',
     tokensIn: input, tokensOut: output,
     tokensCacheRead: num(detailsIn?.cached_tokens) ?? num(u.prompt_cache_hit_tokens) ?? num(u.cached_tokens),
     tokensReasoning: num(u.reasoning_tokens) ?? num(detailsOut?.reasoning_tokens),
     latencyMs: null, ok: true, time, category: null,
-    sessionId: typeof raw.sessionId === 'string' ? raw.sessionId : null,
+    sessionId,
+    // dedupeKey 只用行内 sessionId（保持与历史行一致的主键 ⇒ 只补 sessionId 走 upsert，不会重复入账）
     dedupeKey: `wb:${String(raw.sessionId ?? '')}:${id}`,
     rawPayload: line.slice(0, 16_000),
     schema_version: 1,
@@ -82,13 +98,13 @@ export const workbuddyAdapter: SourceAdapter = {
     const read = await readJsonlIncremental({
       files,
       stateFile,
-      parse: (row, line) => parseLine(row, line),
-      isSuspicious: line => line.startsWith('{'),
+      parse: (row, line, file) => parseLine(row, line, file),
+      isSuspicious: (line, parsed) => looksLikeUsageLine(line, parsed),
     });
     // 第一段只读：事件与游标快照交主进程，入账成功后才落盘
     return {
       ok: true, emitted: read.events.length, rows: read.rows,
-      events: read.events, state: read.state, pathsChanged: read.pathsChanged,
+      events: read.events, state: read.state, pathsChanged: read.pathsChanged, stalled: read.stalled,
     };
   },
 };
