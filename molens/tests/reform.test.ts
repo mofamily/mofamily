@@ -16,7 +16,7 @@ import { mergePricing, defaultPricingDoc } from '../src/core/default-pricing.ts'
 import { defaultSettings, loadSettings, saveSettings } from '../src/core/settings.ts';
 import { CANDIDATE_PATTERNS, discoverLocalSourcesDetailed } from '../src/core/sources/registry.ts';
 import { validateTemplate, exportTemplate, previewImport } from '../src/core/pricing-template.ts';
-import { ADAPTERS, workbuddyAdapter, claudeAdapter, codexAdapter, atomcodeAdapter, qoderUsageAdapter, cagentAdapter } from '../src/core/sources/adapters/index.ts';
+import { ADAPTERS, workbuddyAdapter, claudeAdapter, codexAdapter, qoderUsageAdapter, cagentAdapter } from '../src/core/sources/adapters/index.ts';
 import { marvisAdapter, lingmaAdapter, zcodeAdapter } from '../src/core/sources/adapters/sqlite-specs.ts';
 import { makeSessionAdapter, CODEARTS_SPEC, QWEN_SPEC, MINIMAX_SPEC } from '../src/core/sources/adapters/session-specs.ts';
 import { ensureColorSlots, sourceSlot, sourceColorVar, sourceBadge, intensityOpacity, intensityTextVar } from '../src/core/source-colors.ts';
@@ -139,8 +139,9 @@ test('策略模式：reported 优先，TablePricing 按生效费率表计算，P
   const table = evaluatePricing(rows[1], doc, [new TablePricing(), new NonePricing()]);
   assert.equal(table?.basis, 'priced');
   assert.equal(table?.priceVersion, 'v2');
-  // billableInput=850→0.0085 + cacheRead 100→0.0001 + cacheWrite 50→0.0005 + output 500→0.01 + reasoning 80→0.0016
-  assert.equal(table?.amount, 0.0207);
+  // billableInput=850→0.0085 + cacheRead 100→0.0001 + cacheWrite 50→0.0005 + output 500→0.01
+  // 未配置 reasoningPer1K ⇒ reasoning 已含在 tokens_out 内，不再额外加价（P1-2 去重）
+  assert.equal(table?.amount, 0.0191);
   const points = evaluatePricing(rows[1], doc, [new PointsRulePricing(), new NonePricing()]);
   assert.equal(points?.basis, 'estimated');
   assert.equal(points?.amount, 4.5);
@@ -156,9 +157,16 @@ test('策略模式：reported 优先，TablePricing 按生效费率表计算，P
 test('credit 独立账本幂等且不污染 events 统计', async () => {
   const ledger = await Ledger.open();
   await ledger.insertEvents([fullEvent() as never]);
-  const a = await ledger.recordCreditSnapshot({ software: 'mofang', provider: 'TokenHub', balance: 1200, unit: 'points', source: 'manual' });
-  const b = await ledger.recordCreditSnapshot({ software: 'mofang', provider: 'TokenHub', balance: 1200, unit: 'points', source: 'manual' });
-  assert.equal(a.id, b.id, '同一快照幂等');
+  const t1 = '2026-12-27T10:00:00.000Z';
+  const a = await ledger.recordCreditSnapshot({ software: 'mofang', provider: 'TokenHub', balance: 1200, unit: 'points', source: 'manual', time: t1 });
+  const b = await ledger.recordCreditSnapshot({ software: 'mofang', provider: 'TokenHub', balance: 1200, unit: 'points', source: 'manual', time: t1 });
+  assert.equal(a.id, b.id, '同一时刻同一快照幂等');
+  // 余额 1200 → 800 → 1200：第二次 1200 是新的观测（幂等键含时间），不能被当重复丢弃
+  await ledger.recordCreditSnapshot({ software: 'mofang', provider: 'TokenHub', balance: 800, unit: 'points', source: 'manual', time: '2026-12-27T10:05:00.000Z' });
+  const back = await ledger.recordCreditSnapshot({ software: 'mofang', provider: 'TokenHub', balance: 1200, unit: 'points', source: 'manual', time: '2026-12-27T10:10:00.000Z' });
+  assert.notEqual(back.id, a.id, '余额回到历史值也算新快照');
+  assert.equal(ledger.creditSnapshots()[0].balance, 1200, '最新余额为回到的 1200');
+  assert.equal(ledger.creditSnapshots()[0].time, '2026-12-27T10:10:00.000Z', '最新快照时间是第二次 1200 的时刻');
   await ledger.recordCreditEvent({ software: 'mofang', provider: 'TokenHub', delta: -50, reason: 'consume', basis: 'estimated' });
   assert.equal(ledger.creditSnapshots().length, 1);
   assert.equal(ledger.creditEvents().length, 1);
@@ -190,26 +198,32 @@ test('来源能力注册表与只读扫描：候选默认关闭，配置持久�
   await fs.rm(dir, { recursive: true, force: true });
 });
 
-test('费率表注入账本后 summary/events/health 自动按策略计算，不覆盖 reported', async () => {
+test('入库即定价：reported 原值保留，缺成本的行按事件时间算快照；之后改价 / 撤表都不影响已入库成本', async () => {
   const ledger = await Ledger.open();
-  await ledger.insertEvents([
-    fullEvent({ costAmount: 0.5, costBasis: 'reported' }) as never,
-    fullEvent({ costAmount: null, costBasis: null, time: new Date(Date.now() - 1000).toISOString() }) as never,
-  ]);
   const doc: PricingDoc = {
     version: 3,
     rules: [{ upstream: 'tokenhub', model: 'hy4', currency: 'CNY', inputPer1K: 0.01, outputPer1K: 0.02, effectiveFrom: '2020-01-01' }],
   };
-  assert.equal(ledger.summary(7).costTotal, 0.5, '未注入费率表时只算 reported');
   ledger.setPricing(doc);
+  await ledger.insertEvents([
+    fullEvent({ costAmount: 0.5, costBasis: 'reported' }) as never,
+    fullEvent({ costAmount: null, costBasis: null, time: new Date(Date.now() - 1000).toISOString() }) as never,
+  ]);
   const s = ledger.summary(7);
-  assert.equal(s.costTotal, 0.5 + 0.0216, '注入后按表补齐（含缓存/推理回退单价，合计 0.0216）');
+  assert.equal(s.costTotal, 0.5 + 0.02, 'reported 原值 + 按表算出的 priced（未配 reasoningPer1K 不重复计推理，合计 0.02）');
   assert.equal(s.costBasis.priced, 1);
   assert.equal(s.costBasis.reported, 1);
+  const pricedRow = ledger.events({ days: 7 }).find(r => r.cost_basis === 'priced');
+  assert.equal(pricedRow?.cost_price_version, 'v3', '价目版本已落库');
+  assert.ok(pricedRow?.cost_rule_id, '命中规则身份已落库');
+  assert.ok(pricedRow?.cost_priced_at, '定价时刻已落库');
   assert.equal(ledger.events({ days: 7 }).find(r => r.cost_basis === 'reported')?.cost_amount, 0.5, 'reported 不被覆盖');
-  assert.equal(ledger.health(24).burnRate24h.cost, 0.5 + 0.0216, '24h 消耗速率同步走策略链');
+  assert.equal(ledger.health(24).burnRate24h.cost, 0.5 + 0.02, '24h 消耗速率读落库成本');
+  // 改价：只影响之后入库的事件（已入库成本不漂移）
+  ledger.setPricing({ version: 4, rules: [{ upstream: 'tokenhub', model: 'hy4', currency: 'CNY', inputPer1K: 1, outputPer1K: 2, effectiveFrom: '2020-01-01' }] });
+  assert.equal(ledger.summary(7).costTotal, 0.5 + 0.02, '改价后历史成本不漂移');
   ledger.setPricing(null);
-  assert.equal(ledger.summary(7).costTotal, 0.5, '撤销费率表后恢复原值');
+  assert.equal(ledger.summary(7).costTotal, 0.5 + 0.02, '撤销费率表后历史成本保持');
   ledger.close();
 });
 
@@ -256,7 +270,7 @@ test('v1.1：software 归一化把 UA 映射为可读接出方', () => {
   assert.equal(normalizeSoftware('unknown', '', ''), '未知客户端');
 });
 
-test('v1.1：内置默认价目可配置，用户规则优先，missing 模式不套默认', async () => {
+test('v1.1：内置默认价目可配置，用户规则优先，missing 模式不套默认（改历史走重算）', async () => {
   const doc = defaultPricingDoc();
   assert.ok(doc.rules.length >= 10, '内置默认价目覆盖常见模型');
   const ledger = await Ledger.open();
@@ -264,17 +278,27 @@ test('v1.1：内置默认价目可配置，用户规则优先，missing 模式�
     fullEvent({ model: 'opencode/hy4-flash-free', upstream: 'opencode', costAmount: null, costBasis: null }) as never,
     fullEvent({ model: 'glm5.3-flash', upstream: 'atomcode', costAmount: null, costBasis: null, time: new Date(Date.now() - 1000).toISOString() }) as never,
   ]);
+  assert.equal(ledger.summary(7).costTotal, 0, '未注入费率表时入库 ⇒ 未定价（缺价目）');
   ledger.setPricing(mergePricing({ version: 1, rules: [] }, 'builtin'));
+  let r = await ledger.recalcPricing({ days: 7 });
+  assert.equal(r.changed, 2, '两条未定价的老行补上成本快照');
   let s = ledger.summary(7);
-  assert.equal(s.costTotal, 0.00548, '免费档 0 + 默认价目补足 glm5.3-flash（0.002/0.006 含缓存与推理）');
+  assert.equal(s.costTotal, 0.005, '免费档 0 + 默认价目补足 glm5.3-flash（0.002/0.006；未配 reasoningPer1K 不重复计推理）');
   const userRule: PriceRule = { upstream: 'atomcode', model: 'glm5.3-flash', currency: 'CNY', inputPer1K: 0.1, outputPer1K: 0.2 };
   ledger.setPricing(mergePricing({ version: 2, rules: [userRule] }, 'builtin'));
+  assert.equal(ledger.summary(7).costTotal, 0.005, '改价后不重算 ⇒ 历史成本不变');
+  r = await ledger.recalcPricing({ days: 7 });
+  assert.equal(r.changed, 1, '重算只更新命中用户规则的那条');
   s = ledger.summary(7);
   assert.ok(s.costTotal > 0.1, '用户自定义规则覆盖内置默认价目');
   ledger.setPricing(mergePricing({ version: 2, rules: [userRule] }, 'missing'));
+  await ledger.recalcPricing({ days: 7 });
   s = ledger.summary(7);
   assert.equal(s.missingCost, 1, 'missing 模式不套内置免费档规则 → 该条记为缺价目');
-  assert.equal(s.costTotal, 0.216, '仅用户规则生效（0.1/0.2 含缓存与推理）');
+  assert.equal(s.costTotal, 0.2, '仅用户规则生效（0.1/0.2 含缓存；未配推理单价不重复计推理）');
+  // 预览只算不写
+  const preview = ledger.previewPricingRecalc({ days: 7 });
+  assert.equal(preview.changed, 0, '规则未变时重算幂等（无需再写）');
   ledger.close();
 });
 
@@ -285,7 +309,7 @@ test('v1.1：设置新增默认价目模式与来源布局，35+ 预置 agent �
   assert.equal(defaultSettings().sourceNavLayout, 'left');
   assert.equal(defaultSettings().priceUnit, 'per1K');
   assert.equal(defaultSettings().timePrecision, 'day');
-  assert.equal(defaultSettings().ingestIntervalSec, 15);
+  assert.equal(defaultSettings().ingestIntervalSec, 30);
   assert.equal(defaultSettings().showLatency, true);
   await saveSettings(dir, { ...defaultSettings(), retentionDays: 90, defaultPricingMode: 'missing', sourceNavLayout: 'top', priceUnit: 'per1M', timePrecision: 'minute', ingestIntervalSec: 60, showLatency: false });
   const loaded = await loadSettings(dir);
@@ -329,16 +353,18 @@ test('v1.2：费率模板 v1 严格校验、导出与导入差异预览', async 
 
 test('v1.2：缓存三价与缓存命中率统计', async () => {
   const ledger = await Ledger.open();
-  await ledger.insertEvents([fullEvent({ tokensCacheRead: 300, tokensCacheWrite: 100, costAmount: null, costBasis: null }) as never]);
-  const s = ledger.summary(7);
-  assert.equal(s.cacheTokens, 400);
-  assert.equal(s.cacheHitRate, 400 / (1000 + 400), '缓存命中率 = cacheTokens/(tokensIn+cacheTokens)');
   const doc: PricingDoc = {
     version: 1,
     rules: [{ upstream: 'tokenhub', model: 'hy4', currency: 'CNY', inputPer1K: 0.01, outputPer1K: 0.02,
       cacheReadPer1K: 0.001, cacheWritePer1K: 0.005, reasoningPer1K: 0.1 }],
   };
   ledger.setPricing(doc);
+  await ledger.insertEvents([fullEvent({ tokensCacheRead: 300, tokensCacheWrite: 100, costAmount: null, costBasis: null }) as never]);
+  const s = ledger.summary(7);
+  assert.equal(s.cacheTokens, 400);
+  // bridge 按「输入已含缓存」口径（OpenAI 系）：含缓存输入 = max(tokensIn, 缓存) = 1000 ⇒ 命中率 = 400/1000
+  assert.equal(s.inputWithCache, 1000);
+  assert.equal(s.cacheHitRate, 400 / 1000, '缓存命中率 = cacheTokens / 含缓存输入（按来源缓存口径）');
   const priced = ledger.events({ days: 7 })[0];
   assert.equal(priced.cost_basis, 'priced');
   // billableInput=1000-300-100=600→0.006 + cacheRead 300→0.0003 + cacheWrite 100→0.0005
@@ -439,11 +465,17 @@ test('v1.2：Claude Code 适配器（会话 jsonl usage 四字段 + 幂等复采
   await fs.rm(dir, { recursive: true, force: true });
 });
 
-test('v1.2：16 款专用适配器全部注册，Codex 精确 usage 含缓存与推理', async () => {
-  // 2026-12-28：商汤小浣熊从「WPS 灵犀 / 小浣熊」拆出来独立成一款 ⇒ 15 → 16 款。
-  assert.equal(ADAPTERS.length, 16, '16 款默认只读适配器注册（qoder 国际版 + qoder-cn 国内版；gcswitch 汇总已移出；2026-12-28 增商汤小浣熊）');
+test('v1.2：22 款专用适配器全部注册，Codex 精确 usage 含缓存与推理', async () => {
+  // 2026-12-28：商汤小浣熊从「WPS 灵犀 / 小浣熊」拆出来独立成一款 ⇒ 15 → 16 款；
+  // 同日再增 Pi / iFlow / TeleAgent ⇒ 19 款；2026-12-29 增 Trae ⇒ 20 款；
+  // 2026-12-30 千问桌面客户端独立成 qianwen（与千问 CLI=qwen 拆分）⇒ 21 款；同日增华为 DevEco Code CLI ⇒ 22 款。
+  assert.equal(ADAPTERS.length, 22, '22 款默认只读适配器注册（qoder 国际版 + qoder-cn 国内版；2026-12-28 增商汤小浣熊/Pi/iFlow/TeleAgent；2026-12-29 增 Trae；2026-12-30 增千问客户端 qianwen 与华为 DevEco Code deveco）');
   assert.deepEqual(ADAPTERS.slice(0, 5).map(a => a.id), ['workbuddy', 'claude', 'codex', 'atomcode', 'qoder']);
   assert.ok(ADAPTERS.some(a => a.id === 'xiaohuanxiong'), '商汤小浣熊独立注册');
+  assert.ok(ADAPTERS.some(a => a.id === 'teleagent'), 'TeleAgent 注册');
+  assert.ok(ADAPTERS.some(a => a.id === 'trae'), 'Trae 注册');
+  assert.ok(ADAPTERS.some(a => a.id === 'qianwen'), '千问客户端独立注册（与千问 CLI qwen 拆分）');
+  assert.ok(ADAPTERS.some(a => a.id === 'deveco'), '华为 DevEco Code 注册');
   assert.ok(!ADAPTERS.some(a => a.id === 'xiaohuanxiong' && a.label.includes('WPS')), '小浣熊与 WPS 灵犀不再合并成一款');
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-codex-'));
   const sessions = path.join(dir, 'sessions');
@@ -472,30 +504,7 @@ test('v1.2：16 款专用适配器全部注册，Codex 精确 usage 含缓存与
   await fs.rm(dir, { recursive: true, force: true });
 });
 
-test('v1.2：AtomCode 估算上下文用量差额（首轮播种不回填历史）', async () => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-atom-'));
-  const bill = path.join(dir, 'datalog', 'bill-abc');
-  await fs.mkdir(bill, { recursive: true });
-  const file = path.join(bill, 'req.jsonl');
-  const makeLine = (tokens: number, step: number) => JSON.stringify({
-    step, session_id: 'at-1', turn_id: 2, request_id: 5, model: 'deepseek-v4-flash', estimated_tokens: tokens,
-  });
-  await fs.writeFile(file, `${makeLine(100, 1)}\n${makeLine(150, 2)}\n`, 'utf8');
-  const ledger = await Ledger.open();
-  const stateFile = path.join(dir, 'atomcode-state.json');
-  const r1 = await collectRound(atomcodeAdapter, { ledger, stateFile, env: { ATOMCODE_DATA_DIR: dir } });
-  assert.equal(r1.inserted, 0, '首轮播种不回填历史估算');
-  await fs.appendFile(file, `${makeLine(210, 3)}\n`, 'utf8');
-  const r2 = await collectRound(atomcodeAdapter, { ledger, stateFile, env: { ATOMCODE_DATA_DIR: dir } });
-  assert.equal(r2.inserted, 1, '估算增量 210-150=60 入账');
-  const row = ledger.events({ days: 7 })[0];
-  assert.equal(row.tokens_in, 60);
-  assert.equal(row.tokens_out, 0, '估算口径不猜输出');
-  assert.equal(row.source, 'atomcode');
-
-  ledger.close();
-  await fs.rm(dir, { recursive: true, force: true });
-});
+// AtomCode 适配器已切换为精确 usage（.events / .meta + .jsonl），用例见 tests/atomcode.test.ts。
 
 test('v1.3：CodeArts / 千问 / MiniMax 通用会话引擎字段映射', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-sess-'));
@@ -606,6 +615,38 @@ test('v1.4：自定义来源可选适配器模板解析真实协议', async () =
   await fs.rm(dir, { recursive: true, force: true });
 });
 
+test('v1.5：单采只保留自己的修剪语义——pruneMissingCursors=false 不删其他自定义来源的游标', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-custom-cursor-'));
+  const fileA = path.join(dir, 'a.jsonl');
+  const fileB = path.join(dir, 'b.jsonl');
+  const line = (model: string) => JSON.stringify({ model, upstream: 'u', software: 's', source: 's',
+    time: new Date().toISOString(), tokensIn: 10, tokensOut: 5, ok: true }) + '\n';
+  await fs.writeFile(fileA, line('m-a'), 'utf8');
+  await fs.writeFile(fileB, line('m-b'), 'utf8');
+  const cfg = (id: string, p: string) => ({ id, label: id, path: p, format: 'jsonl' as const, granularity: 'single' as const, enabled: true });
+  const ledger = await Ledger.open();
+  try {
+    const both = await ingestCustomSources({ dataDir: dir, ledger, configs: [cfg('custom-a', fileA), cfg('custom-b', fileB)] });
+    assert.equal(both.inserted, 2);
+    const cursorFile = path.join(dir, 'custom-state.json');
+    const before = JSON.parse(await fs.readFile(cursorFile, 'utf8')) as { files: Record<string, number> };
+    assert.ok(Object.keys(before.files).length === 2, '两来源游标都已落盘');
+
+    // 单采 A（与主进程 ingest-source 同参）：不得清掉 B 的游标
+    await ingestCustomSources({ dataDir: dir, ledger, configs: [cfg('custom-a', fileA)], pruneMissingCursors: false });
+    const after = JSON.parse(await fs.readFile(cursorFile, 'utf8')) as { files: Record<string, number> };
+    assert.deepEqual(Object.keys(after.files).sort(), Object.keys(before.files).sort(), 'B 的游标必须保留');
+
+    // 默认修剪（全量采集路径）：可清理已删除来源的游标
+    await ingestCustomSources({ dataDir: dir, ledger, configs: [cfg('custom-a', fileA)] });
+    const pruned = JSON.parse(await fs.readFile(cursorFile, 'utf8')) as { files: Record<string, number> };
+    assert.equal(Object.keys(pruned.files).length, 1, '全量采集时清掉不在配置里的旧游标');
+  } finally {
+    ledger.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('v2.1：byDay.bySource 多来源同日聚合', async () => {
   const ledger = await Ledger.open();
   await ledger.insertEvents([
@@ -634,7 +675,8 @@ test('v2.1：固定席位颜色注册表稳定不重排 + 4 档强度', () => {
   assert.equal(later.codearts, 2, '重排后 CodeArts 仍为槽 2');
   assert.equal(later.newagent, 4, '新来源按空闲槽分配');
   assert.equal(sourceSlot('unknown', later), 9, '超出 8 槽归其他');
-  assert.equal(sourceColorVar('workbuddy', later), 'var(--viz-series-1)');
+  assert.equal(sourceColorVar('workbuddy', later), '#2E7D6B', '默认个性色优先于历史自动数字槽位');
+  assert.equal(sourceColorVar('unknown', later), 'var(--viz-series-9)', '未适配来源仍走槽位兜底');
   assert.equal(sourceBadge('workbuddy'), 'W');
   assert.equal(intensityOpacity(10, 10), 1);
   assert.equal(intensityOpacity(6, 10), 0.85);
@@ -818,12 +860,14 @@ test('v2.8：跨机器路径解析支持 MOLENS_HOME / MOLENS_APPDATA 覆盖', a
 
 test('v2.9：自定义 hex 颜色与固定槽位共存', async () => {
   const { sourceColorVar, resolveColorHex, ensureColorSlots } = await import('../src/core/source-colors.ts');
-  const slots = { workbuddy: 1, 'custom-123': '#12AB34' };
-  assert.equal(sourceColorVar('workbuddy', slots), 'var(--viz-series-1)');
+  const slots = { workbuddy: 1, chatbox: 3, 'custom-123': '#12AB34' };
+  assert.equal(sourceColorVar('workbuddy', slots), '#2E7D6B', '默认个性色优先于历史槽位');
+  assert.equal(sourceColorVar('chatbox', slots), 'var(--viz-series-3)', '未适配来源保留数字槽位');
   assert.equal(sourceColorVar('custom-123', slots), '#12AB34');
   assert.equal(resolveColorHex('custom-123', slots), '#12AB34');
   assert.equal(resolveColorHex('workbuddy', slots, false), '#2E7D6B');
-  assert.equal(resolveColorHex('workbuddy', slots, true), '#4FB3A0');
+  assert.equal(resolveColorHex('workbuddy', slots, true), '#2E7D6B', '默认个性色深浅主题一致');
+  assert.equal(resolveColorHex('chatbox', slots, true), '#F0947A', '数字槽位按深色主题解析');
   assert.equal(ensureColorSlots(['codearts', 'custom-123'], slots).codearts, 2, '自定义 hex 不占固定槽位');
   assert.equal(ensureColorSlots(['codearts', 'custom-123'], slots)['custom-123'], '#12AB34', 'ensureColorSlots 保留自定义 hex 不被抹回槽位');
 });

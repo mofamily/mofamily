@@ -149,7 +149,7 @@ test('没有稳定行键时：内容 hash 主键 + upsert ⇒ 重放不新增、
   await fs.rm(dir, { recursive: true, force: true });
 });
 
-test('明细原始负载：默认保留（明细以墨镜自己的库为准）；可关闭、可一次性瘦身', async () => {
+test('明细原始负载：默认不保留（与设置默认值一致）；可开启、可一次性瘦身', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molens-raw-'));
   const ledger = await Ledger.open(path.join(dir, 'ledger.db'));
   const event = {
@@ -158,18 +158,19 @@ test('明细原始负载：默认保留（明细以墨镜自己的库为准）�
     time: '2026-12-27T11:53:22.233Z', schema_version: 1,
     rawPayload: '{"prompt":"这段原始负载可能有提示词片段"}',
   };
-  // 默认保留（用户决定：明细以墨镜自己的库为准，不必回源文件现查）
+  // 默认不保留（原始负载占账本大头且可能含提示词；权威在源文件）
   await ledger.insertEvents([event]);
   const rows = ledger.events({ days: 0, limit: 10 });
   assert.equal(rows.length, 1);
-  assert.ok(rows[0].raw_payload?.includes('提示词片段'), '默认应保留原始负载');
-  assert.ok(ledger.rawPayloadBytes() > 0);
+  assert.equal(rows[0].raw_payload, null, '默认不保留原始负载');
+  assert.equal(ledger.rawPayloadBytes(), 0);
 
-  // 关闭 ⇒ 新采集不再写原始行
-  ledger.setKeepRawPayload(false);
+  // 开启 ⇒ 新采集写原始行
+  ledger.setKeepRawPayload(true);
   await ledger.insertEvents([{ ...event, time: '2026-12-27T11:53:23.233Z' }]);
   const newer = ledger.events({ days: 0, limit: 10 }).find(r => r.time === '2026-12-27T11:53:23.233Z');
-  assert.equal(newer?.raw_payload, null, '关闭后不写原始负载');
+  assert.ok(newer?.raw_payload?.includes('提示词片段'), '开启后保留原始负载');
+  assert.ok(ledger.rawPayloadBytes() > 0);
 
   // 一次性瘦身 ⇒ 清空已有原始行
   const changed = await ledger.stripRawPayload();

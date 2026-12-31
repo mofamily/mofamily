@@ -62,15 +62,21 @@ test('readDshUsage：真实形状解析 + 坏文件/缺文件静默空', async (
   }
 });
 
-test('dshRowToEvent：token 两侧合并映射（缓存归输入、推理归输出）', () => {
+test('dshRowToEvent：增量映射——tokensOut 只含 output，缓存/推理走独立字段', () => {
   const event = dshRowToEvent({
     date: '2026-09-13', provider: 'deepseek-official', model: 'deepseek-v4-flash',
     inputTokens: 100, outputTokens: 200, cacheReadTokens: 300, cacheWriteTokens: 40, reasoningTokens: 50, calls: 3,
-  }, 440, 250);
+  }, { in: 100, out: 200, cr: 300, cw: 40, rs: 50, cost: 1.5 }, 'transition-1');
   assert.equal(event.software, 'dsh');
   assert.equal(event.upstream, 'deepseek-official');
-  assert.equal(event.tokensIn, 440, 'input+cacheRead+cacheWrite');
-  assert.equal(event.tokensOut, 250, 'output+reasoning');
+  assert.equal(event.tokensIn, 100);
+  assert.equal(event.tokensOut, 200, '只含 output——reasoning 由定价公式单独计价，不能并进 tokensOut');
+  assert.equal(event.tokensCacheRead, 300);
+  assert.equal(event.tokensCacheWrite, 40);
+  assert.equal(event.tokensReasoning, 50);
+  assert.equal(event.costAmount, 1.5);
+  assert.equal(event.costBasis, 'reported');
+  assert.equal(event.dedupeKey, 'transition-1');
   assert.equal(event.ok, true);
   assert.equal(event.latencyMs, null);
   assert.ok(event.time.startsWith('2026-09-13'), '事件时间落在聚合日');
@@ -159,6 +165,78 @@ test('ingestDsh：同日两次相同增量各入一条（幂等键带累计跃�
     // 真正的字节级重放（游标回退重读同一份账本）仍然幂等
     const replay = await ingestDsh({ dataDir: f.dir, ledger: f.ledger, ledgerFile: f.ledgerFile });
     assert.equal(replay.emitted, 0, '同一累计值再读一次零事件');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+// 2026-12-28 三重口径修正的回归：缓存/推理与 tokens 一样做差额（旧版直塞当日累计 ⇒ 缓存重复计、命中率虚高）。
+test('ingestDsh：缓存增量差额——首轮全量，二轮只入 Δ缓存', async () => {
+  const f = await fixture();
+  try {
+    const u: Usage = { inputTokens: 1000, outputTokens: 500, cacheReadTokens: 1000, cacheWriteTokens: 100, reasoningTokens: 0, calls: 1 };
+    await f.writeLedger(dayDoc({ '2026-09-13': { 'deepseek-official': { 'deepseek-v4-flash': u } } }));
+    const first = await ingestDsh({ dataDir: f.dir, ledger: f.ledger, ledgerFile: f.ledgerFile });
+    assert.equal(first.inserted, 1);
+    const firstEvent = f.ledger.events({ days: 0, limit: 10 })[0];
+    assert.equal(firstEvent.tokens_cache_read, 1000, '新键首轮：当日累计即增量');
+
+    // 当日缓存继续命中：累计 1000 → 1800 ⇒ 增量事件只带 Δ800
+    await f.writeLedger(dayDoc({ '2026-09-13': { 'deepseek-official': { 'deepseek-v4-flash': { ...u, cacheReadTokens: 1800, calls: 2 } } } }));
+    const second = await ingestDsh({ dataDir: f.dir, ledger: f.ledger, ledgerFile: f.ledgerFile });
+    assert.equal(second.emitted, 1, '缓存增量也该出事件');
+    const delta = f.ledger.events({ days: 0, limit: 10 }).find(e => e.tokens_cache_read === 800);
+    assert.ok(delta, '差额事件 tokens_cache_read=Δ800');
+    // 累计值不再被原样塞进事件：账本里没有 cacheRead=1800 的行（那就是重复计）
+    assert.equal(f.ledger.events({ days: 0, limit: 10 }).some(e => e.tokens_cache_read === 1800), false);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('ingestDsh：旧版 state（无缓存基线）读到时只建基线，不补造缓存增量', async () => {
+  const f = await fixture();
+  try {
+    // 手写一份旧格式 state（2026-12-28 之前的形状：只有 i/o/c）
+    const u: Usage = { inputTokens: 2000, outputTokens: 800, cacheReadTokens: 50000, cacheWriteTokens: 0, reasoningTokens: 300, calls: 5 };
+    await f.writeLedger(dayDoc({ '2026-09-13': { 'deepseek-official': { 'deepseek-v4-flash': u } } }));
+    await fs.writeFile(path.join(f.dir, 'dsh-state.json'), JSON.stringify({
+      version: 1,
+      rows: { '2026-09-13::deepseek-official::deepseek-v4-flash': { i: 1500, o: 700, c: 4 } },
+    }), 'utf8');
+    const result = await ingestDsh({ dataDir: f.dir, ledger: f.ledger, ledgerFile: f.ledgerFile });
+    assert.equal(result.emitted, 1, 'tokens 有增量照常出事件');
+    const event = f.ledger.events({ days: 0, limit: 10 }).find(e => e.tokens_in === 500);
+    assert.ok(event);
+    assert.equal(event.tokens_cache_read, 0, '缓存基线缺失 ⇒ 本轮不补缓存增量（旧版会把当日累计 50000 整个塞进来 = 重复计）');
+    assert.equal(event.tokens_reasoning, 0, '推理同理');
+    // 下一轮起基线已建：缓存继续涨时正常出 Δ
+    await f.writeLedger(dayDoc({ '2026-09-13': { 'deepseek-official': { 'deepseek-v4-flash': { ...u, cacheReadTokens: 51000, calls: 6 } } } }));
+    const next = await ingestDsh({ dataDir: f.dir, ledger: f.ledger, ledgerFile: f.ledgerFile });
+    assert.equal(next.emitted, 1);
+    assert.ok(f.ledger.events({ days: 0, limit: 10 }).some(e => e.tokens_cache_read === 1000), 'Δ1000 正常入账');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+// reasoning 双重计价回归：定价公式 output 与 reasoning 分别计价，tokensOut 必须不含 reasoning。
+test('ingestDsh：入库定价——reasoning 不再被按 output 单价重复计', async () => {
+  const f = await fixture();
+  try {
+    f.ledger.setPricing({
+      version: 1,
+      rules: [{ upstream: 'deepseek-official', model: 'deepseek-v4-flash', currency: 'CNY', inputPer1K: 1, outputPer1K: 2, reasoningPer1K: 4 }],
+    });
+    const u: Usage = { inputTokens: 1000, outputTokens: 500, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 100, calls: 1 };
+    await f.writeLedger(dayDoc({ '2026-09-13': { 'deepseek-official': { 'deepseek-v4-flash': u } } }));
+    await ingestDsh({ dataDir: f.dir, ledger: f.ledger, ledgerFile: f.ledgerFile });
+    const event = f.ledger.events({ days: 0, limit: 10 })[0];
+    assert.equal(event.tokens_out, 500, 'tokensOut 不含 reasoning');
+    // 期望：1000/1000×1 + 500/1000×2 + 100/1000×4 = 1 + 1 + 0.4 = 2.4
+    // 旧算法 tokensOut=600 ⇒ 1000/1000×1 + 600/1000×2 + 100/1000×4 = 1 + 1.2 + 0.4 = 2.6（reasoning 被多算一次）
+    assert.equal(event.cost_amount, 2.4, 'reasoning 只按 reasoning 单价计一次');
+    assert.equal(event.cost_basis, 'priced');
   } finally {
     await f.cleanup();
   }

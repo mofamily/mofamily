@@ -122,6 +122,27 @@ test('小浣熊：游标切在 header 与用量行之间时，回扫文件找回
   assert.ok(headerEnd > cut);
 });
 
+test('小浣熊：含中文的多字节文件增量读时，按 UTF-8 字节定位行首（回扫模型名不丢）', async t => {
+  const fx = await fixture();
+  t.after(() => fs.rm(fx.dir, { recursive: true, force: true }));
+  const header = {
+    type: 'request/header', seq: 1, time: 1798356077257,
+    data: { turn: 1, step: 1, header: { config: { provider: 'openai', model: 'sn-sensenova-6-9-flash' }, system: '这是很长的中文系统提示词，用来制造多字节偏移。'.repeat(20) } },
+  };
+  const file = await fx.write('sess-cn', [
+    { type: 'session', version: 1, id: 'sess-cn', createdAt: 1 },
+    header,
+    assistantRow({ seq: 9, time: 1798356081282, prompt: 100, completion: 20 }),
+  ]);
+  // 游标切在 header 之后、用量行之前：本块只有用量行，模型名必须靠回扫找 header
+  const raw = await fs.readFile(file, 'utf8');
+  const cut = Buffer.byteLength(raw.split('\n').slice(0, 2).join('\n') + '\n', 'utf8');
+  await fs.writeFile(fx.stateFile, JSON.stringify({ version: 2, files: { [file]: cut } }), 'utf8');
+  const res = await xiaohuanxiongAdapter.read({ stateFile: fx.stateFile, env: fx.env });
+  assert.equal(res.emitted, 1);
+  assert.equal(res.events[0].model, 'sn-sensenova-6-9-flash', '行首必须按字节推进（字符偏移会让回扫切错字节）');
+});
+
 test('小浣熊：回扫找不到 header 时如实记 unknown（不猜模型）', () => {
   const bytes = Buffer.from(JSON.stringify({ type: 'tool/call', seq: 1 }) + '\n', 'utf8');
   assert.equal(modelFromHeaderBefore(bytes, bytes.length), null);

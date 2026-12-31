@@ -127,6 +127,7 @@ test('jsonl-cursor：只消费完整行；可疑零产出不推进；截断重�
     assert.equal(r.badLines, 0);
     assert.equal(r.rows, 1);
     assert.equal(r.pathsChanged, false);
+    assert.equal(r.stalled, false, '正常解析时不是 stalled');
     assert.equal(r.state?.files[file], l1.length + l2.length);
 
     // 本函数不落游标（由主进程入账后写）：未落盘时重读整文件，尾行补全后即可读出 3 条
@@ -144,6 +145,7 @@ test('jsonl-cursor：只消费完整行；可疑零产出不推进；截断重�
     r = await readJsonlIncremental(opts);
     assert.equal(r.events.length, 0);
     assert.equal(r.state?.files[file], 0);
+    assert.equal(r.stalled, true, '疑似协议不匹配零产出 ⇒ stalled(true)，主进程不得记指纹');
 
     // 文件被截断（offset > 文件长度）：从头重读
     await fs.writeFile(file, l1, 'utf8');
