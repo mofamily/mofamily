@@ -17,15 +17,55 @@ import initSqlJs from 'sql.js';
 import type { Database } from 'sql.js';
 import { acquireProcessLock, atomicWrite } from '@mofamily/kernel';
 import type { CallEvent } from '@mofamily/kernel';
-import { applyPricingToRows, type PricingDoc } from './pricing.ts';
+import { DEFAULT_STRATEGY_CHAIN, evaluatePricing, findRule, ruleIdOf, type PricingDoc, type PricingStrategy } from './pricing.ts';
 import { normalizeSoftware } from './software.ts';
 import { DDL, blankRow, columnList, missingExtensionColumns, summaryColumnList, toEventRow } from './ledger-schema.ts';
 import { cutoffISO, enumerateDays, isDateTimeString, isDayString, localDay, rangeEndISO, rangeStartISO } from './ledger-time.ts';
 import { aggregate, emptyAggregate, groupBy, percentile } from './ledger-aggregate.ts';
 import type {
   CreditEventInput, CreditEventRow, CreditSnapshotInput, CreditSnapshotRow,
-  DimAggregate, EventFilter, EventRow, LedgerHealth, LedgerStats, Summary, SummaryOptions,
+  DimAggregate, EventFilter, EventRow, IngestHistoryFilter, IngestRunRow, IngestRunSourceRow,
+  IngestRunWithSources, IngestSourceStatus, IngestTriggerType, LedgerHealth, LedgerStats, PricingRecalcSummary,
+  PricingSnapshot, Summary, SummaryOptions,
 } from './ledger-types.ts';
+
+/** 采集历史行映射（按 ingestRuns 的 SELECT 列序）。 */
+function toIngestRunRow(row: unknown[]): IngestRunRow {
+  return {
+    id: String(row[0]),
+    started_at: String(row[1]),
+    finished_at: String(row[2]),
+    duration_ms: Number(row[3]),
+    trigger_type: String(row[4]) as IngestTriggerType,
+    trigger_source: row[5] === null || row[5] === undefined ? null : String(row[5]),
+    ok: Number(row[6]),
+    error: row[7] === null || row[7] === undefined ? null : String(row[7]),
+    source_count: Number(row[8]),
+    inserted: Number(row[9]),
+    duplicates: Number(row[10]),
+    bad_lines: Number(row[11]),
+    failed: Number(row[12]),
+    ledger_total: row[13] === null || row[13] === undefined ? null : Number(row[13]),
+    created_at: String(row[14]),
+  };
+}
+
+/** 采集历史逐来源行映射（按 ingestRunSources 的 SELECT 列序）。 */
+function toIngestRunSourceRow(row: unknown[]): IngestRunSourceRow {
+  return {
+    id: Number(row[0]),
+    run_id: String(row[1]),
+    source_id: String(row[2]),
+    label: String(row[3]),
+    kind: String(row[4]) as IngestRunSourceRow['kind'],
+    status: String(row[5]) as IngestSourceStatus,
+    inserted: Number(row[6]),
+    rows: Number(row[7]),
+    skipped: Number(row[8]),
+    error: row[9] === null || row[9] === undefined ? null : String(row[9]),
+    created_at: String(row[10]),
+  };
+}
 
 export type * from './ledger-types.ts';
 export { percentile } from './ledger-aggregate.ts';
@@ -50,35 +90,48 @@ export class Ledger {
   private db!: Database;
   private file: string | null;
   private processLock: { release(): void } | null = null;
-  /** 本地费率表（按需注入）；查询时按策略链补齐成本，不改写落库的 reported 原值。 */
+  /** 本地费率表（按需注入）。2026-12-28 起「入库即定价」：入库时用 snapshotFor 写成本快照；
+   *  查询/聚合**不再**按策略链补算成本——改价只影响之后入库的事件，已有历史要显式走 recalcPricing。 */
   private pricing: PricingDoc | null = null;
   /**
-   * 是否在账本里保留**原始负载**（源文件那一行原文，截断 16KB）。默认 true。
-   * 明细以墨镜自己的库为准（用户随时能看原始行、能溯源）；代价是体积与写入放大
-   * （原始负载实测占账本 70%，每次入账都要全量重写整个库）⇒ 想省空间时可在设置里一次性瘦身。
+   * 是否在账本里保留**原始负载**（源文件那一行原文，截断 16KB）。默认 false（与 settings 默认值一致）。
+   * 原始负载实测占账本 70% 且每次入账都要全量重写整个库；想留可在设置里打开，再用「瘦身」一次性清除。
    */
-  private keepRawPayload = true;
+  private keepRawPayload = false;
   /**
-   * 延迟落盘：采集轮内先攒在内存（sql.js 本来就整库在内存），
+   * 延迟落盘（**引用计数**）：采集轮内先攒在内存（sql.js 本来就整库在内存），
    * 一轮结束时**只写一次**盘（否则每批都全量重写 271MB，写放大 4 倍）。
+   * 计数而非布尔：采集与导入可能并发（都开了延迟），先结束的一方不能把另一方的延迟提前解除
+   * ——旧写法没有计数，导入中途撞上采集的 flushPersist，后续批次退回每批整库落盘（写放大，不丢数据）。
    * 中途崩溃 ⇒ 这轮数据没落盘，但源文件还在 ⇒ 下轮重采（幂等键去重）不丢数据。
    */
-  private persistDeferred = false;
+  private deferDepth = 0;
+  /** 增加/释放延迟落盘（引用计数）。P2-13：false 只释放一层（兼容旧调用），不再强制归零——
+   *  否则并发的一方结束会把另一方的延迟提前解除，导致中间批次退回整库落盘；
+   *  出错兜底用 releasePersistDeferred() 与 setPersistDeferred(true) 成对调用。 */
+  setPersistDeferred(value: boolean): void {
+    if (value === true) this.deferDepth++;
+    else if (this.deferDepth > 0) this.deferDepth--;
+  }
+
+  /** 释放一层延迟落盘：计数归零时把攒着的数据写一次盘（还在别的延迟层里则只减计数）。 */
+  async releasePersistDeferred(): Promise<void> {
+    if (this.deferDepth > 0) this.deferDepth--;
+    if (this.deferDepth > 0) return;
+    await this.persist();
+  }
+
+  /** 兼容旧接口：等价于 releasePersistDeferred()（释放一层并在归零时落盘）。 */
+  async flushPersist(): Promise<void> {
+    await this.releasePersistDeferred();
+  }
+
   /** 上次落盘时的 SQLite 变更计数：没变 ⇒ 库内容与磁盘一致 ⇒ 不用整体重写。 */
   private contentVersion = -1;
   /** 建表/建索引/迁移之后必须落一次盘（DDL 不计入 total_changes）。 */
   private schemaDirty = true;
-
-  setPersistDeferred(value: boolean): void {
-    this.persistDeferred = value === true;
-  }
-
-  /** 结束延迟落盘：把攒着的数据写一次。 */
-  async flushPersist(): Promise<void> {
-    if (!this.persistDeferred) return;
-    this.persistDeferred = false;
-    await this.persist();
-  }
+  /** 账本身份（meta.ledger_id）：新建/重建/换库都会变，源指纹据此判断是否作废。 */
+  private ledgerId = '';
 
   setKeepRawPayload(value: boolean): void {
     this.keepRawPayload = value === true;
@@ -88,8 +141,47 @@ export class Ledger {
     this.pricing = doc;
   }
 
-  private priced(rows: EventRow[]): EventRow[] {
-    return this.pricing ? applyPricingToRows(rows, this.pricing).rows : rows;
+  /** 定价时刻：事件发生时间（解析不了才退回现在）——规则按「事件发生的时刻」生效。 */
+  private static atOf(time: string): Date {
+    const t = Date.parse(time);
+    return Number.isNaN(t) ? new Date() : new Date(t);
+  }
+
+  /** 事件 → 计算用的行（与落库行同口径）。 */
+  private static rowOfEvent(event: CallEvent): EventRow {
+    return {
+      ...blankRow(),
+      software: event.software, model: event.model, upstream: event.upstream,
+      tokens_in: event.tokensIn ?? null, tokens_out: event.tokensOut ?? null, latency_ms: event.latencyMs ?? null,
+      ok: event.ok ? 1 : 0, category: event.category ?? null, time: event.time, source: event.source,
+      tokens_cache_read: event.tokensCacheRead ?? null, tokens_cache_write: event.tokensCacheWrite ?? null,
+      tokens_reasoning: event.tokensReasoning ?? null,
+      cost_amount: event.costAmount ?? null, cost_currency: event.costCurrency ?? null, cost_basis: event.costBasis ?? null,
+    };
+  }
+
+  /** 按给定费率表与策略链算一条行的成本快照（入库定价与重算共用）。 */
+  private priceSnapshot(row: EventRow, doc: PricingDoc, chain: PricingStrategy[]): PricingSnapshot {
+    const at = Ledger.atOf(row.time);
+    // 重算时行上已有落库成本：必须按「没有成本」来算（否则 ReportedPricing 会原样回显旧值，等于没重算）
+    const probe: EventRow = { ...row, cost_amount: null, cost_currency: null, cost_basis: null };
+    const rule = findRule(doc, probe, at);
+    const result = evaluatePricing(probe, doc, chain, at);
+    return {
+      amount: result ? result.amount : null,
+      currency: result ? result.currency : null,
+      basis: result ? result.basis : null,
+      ruleId: rule ? ruleIdOf(rule) : null,
+      priceVersion: `v${doc.version}`,
+      pricedAt: new Date().toISOString(),
+    };
+  }
+
+  /** 入库即定价：按「事件时间」匹配规则并算出快照；reported 原值保留（返回 null = 不写快照）。 */
+  private snapshotFor(event: CallEvent): PricingSnapshot | null {
+    if (event.costAmount !== null && event.costAmount !== undefined) return null;
+    if (!this.pricing) return null;                     // 未注入费率表 ⇒ 留待「重算历史成本」
+    return this.priceSnapshot(Ledger.rowOfEvent(event), this.pricing, DEFAULT_STRATEGY_CHAIN);
   }
 
   private constructor(file: string | null) {
@@ -125,6 +217,8 @@ export class Ledger {
       }
       ledger.db.exec(DDL);
       ledger.migrate();
+      // 账本身份首次生成后立即落盘（新库为空 / 老库升级只写一次），否则重开又会生成新 id
+      if (ledger.ensureLedgerId()) await ledger.persist();
       return ledger;
     } catch (error) {
       ledger.db?.close();
@@ -142,8 +236,30 @@ export class Ledger {
     }
   }
 
-  /** 单行写入（**upsert**：冲突就更新，不存在就插入）。 */
-  private upsertOne(id: string, event: CallEvent): void {
+  /** 账本身份：首次打开时生成并写进 meta 表，之后随库走（删库重建 / 恢复旧备份 ⇒ 身份变化）。 */
+  get id(): string {
+    return this.ledgerId;
+  }
+
+  /** 确保账本身份存在；返回 true = 本次新生成（调用方需要落盘）。 */
+  private ensureLedgerId(): boolean {
+    const existing = this.db.exec("SELECT value FROM meta WHERE key = 'ledger_id'")[0]?.values?.[0]?.[0];
+    if (typeof existing === 'string' && existing) { this.ledgerId = existing; return false; }
+    this.ledgerId = crypto.randomUUID();
+    this.db.run("INSERT INTO meta (key, value) VALUES ('ledger_id', ?)", [this.ledgerId]);
+    return true;
+  }
+
+  /** 单行写入（**upsert**：冲突就更新，不存在就插入）。snap = 本次算出的成本快照（null = 保留原值 / reported）。
+   *  preserveCost（2026-12-28 P1-2）：对**已定价**的旧行（cost_priced_at 非空），冲突更新只写内容列、
+   *  不碰六个成本列——SQLite 类无游标适配器每轮全量重发，旧行成本若按新价重写就是历史漂移；
+   *  成本快照一经落库就定格，改历史一律走显式的 recalcPricing。 */
+  private upsertOne(id: string, event: CallEvent, snap: PricingSnapshot | null, preserveCost = false): void {
+    const costSet = preserveCost
+      ? '' // 已定价行：成本快照原样保留（含规则 id / 价目版本 / 定价时刻）
+      : `,
+         cost_amount=excluded.cost_amount, cost_currency=excluded.cost_currency, cost_basis=excluded.cost_basis,
+         cost_rule_id=excluded.cost_rule_id, cost_price_version=excluded.cost_price_version, cost_priced_at=excluded.cost_priced_at`;
     this.db.run(
       `INSERT INTO events
          (${columnList()})
@@ -155,9 +271,9 @@ export class Ledger {
          http_status=excluded.http_status, error_text=excluded.error_text,
          tokens_cache_read=excluded.tokens_cache_read, tokens_cache_write=excluded.tokens_cache_write,
          tokens_reasoning=excluded.tokens_reasoning, session_id=excluded.session_id,
-         calls_reported=excluded.calls_reported, cost_amount=excluded.cost_amount,
-         cost_currency=excluded.cost_currency, cost_basis=excluded.cost_basis,
-         raw_payload=excluded.raw_payload`,
+         calls_reported=excluded.calls_reported,
+         raw_payload=excluded.raw_payload,
+         dedupe_key=excluded.dedupe_key, stable_key=excluded.stable_key${costSet}`,
       [
         id, event.software, event.model, event.upstream,
         event.tokensIn, event.tokensOut, event.latencyMs,
@@ -169,11 +285,16 @@ export class Ledger {
         event.tokensReasoning ?? null,
         event.sessionId ?? null,
         event.callsReported ?? null,
-        event.costAmount ?? null,
-        event.costCurrency ?? null,
-        event.costBasis ?? null,
+        snap ? snap.amount : (event.costAmount ?? null),
+        snap ? snap.currency : (event.costCurrency ?? null),
+        snap ? snap.basis : (event.costBasis ?? null),
         // 账本默认不留原始负载（体积/写入放大/隐私）；用户可在设置里打开
         this.keepRawPayload ? (event.rawPayload ?? null) : null,
+        event.dedupeKey ?? null,
+        event.stableKey ?? null,
+        snap ? snap.ruleId : null,
+        snap ? snap.priceVersion : null,
+        snap ? snap.pricedAt : null,
       ],
     );
   }
@@ -191,6 +312,19 @@ export class Ledger {
     return found;
   }
 
+  /** 批量里哪些 id 是**已定价**的旧行（cost_priced_at 非空）：重采/upsert 不得覆盖它们的成本快照。 */
+  private pricedExistingIds(ids: string[]): Set<string> {
+    const found = new Set<string>();
+    const CHUNK = 500;
+    for (let i = 0; i < ids.length; i += CHUNK) {
+      const part = ids.slice(i, i + CHUNK);
+      const placeholders = part.map(() => '?').join(',');
+      const res = this.db.exec(`SELECT id FROM events WHERE id IN (${placeholders}) AND cost_priced_at IS NOT NULL`, part);
+      for (const table of res) for (const row of table.values) found.add(String(row[0]));
+    }
+    return found;
+  }
+
   /**
    * 批量写入（**upsert**：冲突就更新，不存在就插入）。
    * - 同一行被上游更新（stableKey 相同、内容变了）⇒ 更新那一行，不新增；
@@ -201,6 +335,9 @@ export class Ledger {
     if (!events.length) return { inserted: 0, updated: 0, duplicates: 0, insertedIndexes: [] };
     const ids = events.map(eventIdOf);
     const existing = this.existingIds(ids);
+    // 已定价的旧行不再按当前费率表重算快照（算了也不会写进 UPDATE，省掉一次定价计算）
+    const pricedExisting = this.pricedExistingIds(ids);
+    const snaps = events.map((event, index) => pricedExisting.has(ids[index]) ? null : this.snapshotFor(event));
     let inserted = 0;
     let updated = 0;
     const insertedIndexes: number[] = [];
@@ -208,7 +345,7 @@ export class Ledger {
     this.db.run('BEGIN');
     try {
       for (const [index, event] of events.entries()) {
-        this.upsertOne(ids[index], event);
+        this.upsertOne(ids[index], event, snaps[index], pricedExisting.has(ids[index]));
         if (seenInBatch.has(ids[index])) continue;       // 批内重复（同一行出现两次）⇒ 不算新增
         seenInBatch.add(ids[index]);
         if (existing.has(ids[index])) updated++; else { inserted++; insertedIndexes.push(index); }
@@ -218,7 +355,7 @@ export class Ledger {
       this.db.run('ROLLBACK');
       throw error;
     }
-    if ((inserted || updated) && !this.persistDeferred) await this.persist();
+    if ((inserted || updated) && this.deferDepth === 0) await this.persist();
     return { inserted, updated, duplicates: events.length - inserted, insertedIndexes };
   }
 
@@ -226,11 +363,11 @@ export class Ledger {
    * 导入用：按**给定的主键 id** 入账（幂等——同 id 已存在则跳过）。
    * 导出/导入必须保住原 id，否则同一批数据会被当成新数据重复入账（见 core/ledger-portability.ts）。
    */
-  async insertExportedEvents(rows: Array<{ id: string; event: CallEvent }>): Promise<{ inserted: number; duplicates: number }> {
+  async insertExportedEvents(rows: Array<{ id: string; event: CallEvent; snapshot?: PricingSnapshot | null }>): Promise<{ inserted: number; duplicates: number }> {
     let inserted = 0;
     this.db.run('BEGIN');
     try {
-      for (const { id, event } of rows) {
+      for (const { id, event, snapshot } of rows) {
         // 导入语义 = 「不存在才插入」（不覆盖账本里已有的行）⇒ 重复导入天然幂等
         this.db.run(
           `INSERT OR IGNORE INTO events (${columnList()}) VALUES (${columnList().split(', ').map(() => '?').join(', ')})`,
@@ -241,8 +378,12 @@ export class Ledger {
             event.httpStatus ?? null, event.errorText ?? null,
             event.tokensCacheRead ?? null, event.tokensCacheWrite ?? null, event.tokensReasoning ?? null,
             event.sessionId ?? null, event.callsReported ?? null,
-            event.costAmount ?? null, event.costCurrency ?? null, event.costBasis ?? null,
+            snapshot ? snapshot.amount : (event.costAmount ?? null),
+            snapshot ? snapshot.currency : (event.costCurrency ?? null),
+            snapshot ? snapshot.basis : (event.costBasis ?? null),
             this.keepRawPayload ? (event.rawPayload ?? null) : null,
+            event.dedupeKey ?? null, event.stableKey ?? null,
+            snapshot ? snapshot.ruleId : null, snapshot ? snapshot.priceVersion : null, snapshot ? snapshot.pricedAt : null,
           ],
         );
         if (this.db.getRowsModified() > 0) inserted++;
@@ -260,6 +401,19 @@ export class Ledger {
   countEvents(filter: EventFilter = {}): number {
     const { where, params } = this.whereOf(filter);
     const result = this.db.exec(`SELECT COUNT(*) FROM events ${where}`, params);
+    return Number(result[0]?.values?.[0]?.[0] ?? 0);
+  }
+
+  /**
+   * 账本里**缺 dedupe_key / stable_key 的行数**（2026-12-28）。
+   * 这些行是「key 列加入之前」入库的老行：它们的主键含当时的 dedupeKey ⇒ 凭导出的列算不出来。
+   * 导出方据此在 manifest 里声明「本文件可能含算不出主键的老行」，导入方才对这些行信任导出的 id
+   * （否则换机/重装时整段历史会被当坏行丢掉）。
+   */
+  countRowsWithoutKeys(): number {
+    const result = this.db.exec(
+      'SELECT COUNT(*) FROM events WHERE (dedupe_key IS NULL OR dedupe_key = \'\') AND (stable_key IS NULL OR stable_key = \'\')',
+    );
     return Number(result[0]?.values?.[0]?.[0] ?? 0);
   }
 
@@ -319,12 +473,33 @@ export class Ledger {
     );
     const rows: EventRow[] = [];
     for (const table of result) for (const row of table.values) rows.push(toEventRow(row));
-    return this.priced(rows);
+    return rows;
   }
 
   /** 失败明细（ok=0；time 窗口内新到旧）。 */
   failures(days = 7, limit = 200): EventRow[] {
     return this.events({ days, status: 'failed', limit });
+  }
+
+  /** 初始化向导取价用：全量事件按 upstream+model 聚合（P1-6）。
+   *  旧实现用 events({days:0, limit:1000}) 只取最近 1000 条 ⇒ 老模型/早期事件全丢；
+   *  这里 SQL GROUP BY 扫全表，不把几十万行载入内存。 */
+  pricingInitSummary(): Array<{ upstream: string; model: string; software?: string; calls: number; tokens: number; cost: number }> {
+    const result = this.db.exec(
+      `SELECT upstream, model, MIN(software) AS software, COUNT(*) AS calls,
+              COALESCE(SUM(COALESCE(tokens_in, 0) + COALESCE(tokens_out, 0)), 0) AS tokens,
+              COALESCE(SUM(COALESCE(cost_amount, 0)), 0) AS cost
+       FROM events GROUP BY upstream, model`,
+    );
+    const rows: Array<{ upstream: string; model: string; software?: string; calls: number; tokens: number; cost: number }> = [];
+    for (const table of result) for (const row of table.values) {
+      rows.push({
+        upstream: String(row[0] ?? ''), model: String(row[1] ?? ''),
+        ...(row[2] === null || row[2] === undefined ? {} : { software: String(row[2]) }),
+        calls: Number(row[3] ?? 0), tokens: Number(row[4] ?? 0), cost: Number(row[5] ?? 0),
+      });
+    }
+    return rows;
   }
 
   /** 窗口内全部明细（聚合输入；不受 events 的 UI 展示上限约束）。
@@ -337,18 +512,83 @@ export class Ledger {
     );
     const rows: EventRow[] = [];
     for (const table of result) for (const row of table.values) rows.push(toEventRow(row));
-    return this.priced(rows);
+    return rows;
+  }
+
+  /**
+   * 重算历史成本（预览 / 执行共用）：按当前费率表、以**事件时间**重新匹配规则并算出快照。
+   * - 规则没变、且已定过价的行不算变化（幂等：重复点重算不会反复写库）；
+   * - 改价 / 新增 / 删除规则只影响之后入库的事件；要改历史必须显式走这里；
+   * - 老行（从未定价，cost_priced_at 为 NULL）即使算出来仍是缺价目，也会补上定价时刻 ⇒ 之后不再被重复计算。
+   */
+  private computeRecalc(filter: EventFilter, chain: PricingStrategy[]): { summary: PricingRecalcSummary; updates: Array<{ id: string; snap: PricingSnapshot }> } {
+    const rows = this.windowRows(filter);
+    const doc = this.pricing;
+    const before: Record<string, number> = {};
+    const after: Record<string, number> = {};
+    const updates: Array<{ id: string; snap: PricingSnapshot }> = [];
+    let missing = 0;
+    for (const row of rows) {
+      if (row.cost_amount !== null) {
+        const key = row.cost_currency || 'unknown';
+        before[key] = (before[key] ?? 0) + row.cost_amount;
+      }
+      // 上游上报的成本（reported）是原值：重算不动它（前后合计里原样计入）
+      if (row.cost_basis === 'reported') {
+        const key = row.cost_currency || 'unknown';
+        after[key] = (after[key] ?? 0) + (row.cost_amount ?? 0);
+        continue;
+      }
+      if (!doc) continue;
+      const snap = this.priceSnapshot(row, doc, chain);
+      if (snap.amount !== null) {
+        const key = snap.currency || 'unknown';
+        after[key] = (after[key] ?? 0) + snap.amount;
+      } else missing++;
+      // 价目版本号只是快照的元数据：版本号变了但算出来的成本没变 ⇒ 不算变化（否则每存一次费率表预览都显示「全部要更新」）
+      const differs = row.cost_amount !== snap.amount || row.cost_currency !== snap.currency || row.cost_basis !== snap.basis
+        || row.cost_rule_id !== snap.ruleId || row.cost_priced_at === null;
+      if (differs) updates.push({ id: row.id, snap });
+    }
+    return { summary: { scanned: rows.length, changed: updates.length, missing, before, after }, updates };
+  }
+
+  /** 重算预览：只算不写（告诉用户多少条会变、各币种前后合计差多少）。 */
+  previewPricingRecalc(filter: EventFilter = {}, chain: PricingStrategy[] = DEFAULT_STRATEGY_CHAIN): PricingRecalcSummary {
+    return this.computeRecalc(filter, chain).summary;
+  }
+
+  /** 执行重算：单事务批量 UPDATE，最后落盘一次；返回与预览同口径的统计。 */
+  async recalcPricing(filter: EventFilter = {}, chain: PricingStrategy[] = DEFAULT_STRATEGY_CHAIN): Promise<PricingRecalcSummary> {
+    const { summary, updates } = this.computeRecalc(filter, chain);
+    if (!updates.length) return summary;
+    this.db.run('BEGIN');
+    try {
+      for (const { id, snap } of updates) {
+        this.db.run(
+          'UPDATE events SET cost_amount = ?, cost_currency = ?, cost_basis = ?, cost_rule_id = ?, cost_price_version = ?, cost_priced_at = ? WHERE id = ?',
+          [snap.amount, snap.currency, snap.basis, snap.ruleId, snap.priceVersion, snap.pricedAt, id],
+        );
+      }
+      this.db.run('COMMIT');
+    } catch (error) {
+      this.db.run('ROLLBACK');
+      throw error;
+    }
+    await this.persist();
+    return summary;
   }
 
   /** 总账聚合：总量 + 按日/渠道/模型/接出方/来源/会话多维（兼容 summary(days) 旧调用）。 */
   summary(options: number | SummaryOptions = 7): Summary {
     const opts: SummaryOptions = typeof options === 'number' ? { days: options } : options;
+    const cacheMode = opts.cacheMode === 'cached-only' ? 'cached-only' : 'all';
     const rows = this.windowRows(opts);
     const from = isDateTimeString(opts.from) ? opts.from.slice(0, 10) : isDayString(opts.from) ? opts.from
       : opts.days && opts.days > 0 ? localDay(cutoffISO(opts.days)) : null;
     const to = isDateTimeString(opts.to) ? opts.to.slice(0, 10) : isDayString(opts.to) ? opts.to
       : localDay(new Date().toISOString());
-    const byDay = groupBy(rows, r => localDay(r.time), opts.breakdownBySource === true);
+    const byDay = groupBy(rows, r => localDay(r.time), opts.breakdownBySource === true, cacheMode);
     if (opts.fillDays !== false && from && to && from <= to) {
       const filled = new Map(byDay.map(d => [d.key, d]));
       for (const day of enumerateDays(from, to)) {
@@ -360,13 +600,13 @@ export class Ledger {
       windowDays: opts.days ?? 7,
       windowFrom: from,
       windowTo: to,
-      ...aggregate(rows),
+      ...aggregate(rows, false, cacheMode),
       byDay,
-      byUpstream: groupBy(rows, r => r.upstream),
-      byModel: groupBy(rows, r => r.model),
-      bySoftware: groupBy(rows, r => normalizeSoftware(r.software, r.upstream, r.source)),
-      bySource: groupBy(rows, r => r.source),
-      bySession: groupBy(rows, r => r.session_id ?? ''),
+      byUpstream: groupBy(rows, r => r.upstream, false, cacheMode),
+      byModel: groupBy(rows, r => r.model, false, cacheMode),
+      bySoftware: groupBy(rows, r => normalizeSoftware(r.software, r.upstream, r.source), false, cacheMode),
+      bySource: groupBy(rows, r => r.source, false, cacheMode),
+      bySession: groupBy(rows, r => r.session_id ?? '', false, cacheMode),
     };
   }
 
@@ -399,6 +639,147 @@ export class Ledger {
     return result.length ? Number(result[0].values[0]?.[0] ?? 0) : 0;
   }
 
+  // ── 采集历史（ingest_runs / ingest_run_sources）──────────────────────
+  /** 写入一次采集记录（run + 逐来源明细，一次事务、一次落盘）。 */
+  async recordIngestRun(input: {
+    id: string;
+    startedAt: string;
+    finishedAt: string;
+    durationMs: number;
+    triggerType: IngestTriggerType;
+    triggerSource?: string | null;
+    ok: boolean;
+    error?: string | null;
+    sourceCount: number;
+    inserted: number;
+    duplicates: number;
+    badLines: number;
+    failed: number;
+    ledgerTotal: number | null;
+    sources: Array<{
+      id: string; label: string; kind: IngestRunSourceRow['kind'];
+      status: IngestSourceStatus; inserted: number; rows: number; skipped: boolean; error?: string | null;
+    }>;
+  }): Promise<void> {
+    const createdAt = new Date().toISOString();
+    this.db.run('BEGIN');
+    try {
+      this.db.run(
+        `INSERT OR REPLACE INTO ingest_runs
+           (id, started_at, finished_at, duration_ms, trigger_type, trigger_source, ok, error,
+            source_count, inserted, duplicates, bad_lines, failed, ledger_total, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          input.id, input.startedAt, input.finishedAt, input.durationMs, input.triggerType,
+          input.triggerSource ?? null, input.ok ? 1 : 0, input.error ?? null,
+          input.sourceCount, input.inserted, input.duplicates, input.badLines, input.failed,
+          input.ledgerTotal, createdAt,
+        ],
+      );
+      for (const one of input.sources) {
+        this.db.run(
+          `INSERT INTO ingest_run_sources
+             (run_id, source_id, label, kind, status, inserted, rows, skipped, error, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            input.id, one.id, one.label, one.kind, one.status, one.inserted, one.rows,
+            one.skipped ? 1 : 0, one.error ?? null, createdAt,
+          ],
+        );
+      }
+      this.db.run('COMMIT');
+    } catch (error) {
+      this.db.run('ROLLBACK');
+      throw error;
+    }
+    await this.persist();
+  }
+
+  /** 采集历史列表（分页 + 筛选；不含逐来源明细）。 */
+  ingestRuns(filter: IngestHistoryFilter = {}): { rows: IngestRunRow[]; total: number } {
+    const conditions: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter.triggerType && filter.triggerType !== 'all') {
+      conditions.push('trigger_type = ?');
+      params.push(filter.triggerType);
+    }
+    if (filter.status && filter.status !== 'all') {
+      if (filter.status === 'changed') conditions.push('inserted > 0');
+      else if (filter.status === 'failed') conditions.push('failed > 0');
+      else if (filter.status === 'unchanged') conditions.push('inserted = 0 AND failed = 0');
+    }
+    if (filter.from) { conditions.push('started_at >= ?'); params.push(filter.from); }
+    if (filter.to) { conditions.push('started_at <= ?'); params.push(filter.to); }
+    if (filter.search) {
+      conditions.push(`EXISTS (SELECT 1 FROM ingest_run_sources s WHERE s.run_id = ingest_runs.id AND (s.label LIKE ? OR s.source_id LIKE ?))`);
+      params.push(`%${filter.search}%`, `%${filter.search}%`);
+    }
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const totalRes = this.db.exec(`SELECT COUNT(*) FROM ingest_runs ${where}`, params);
+    const total = Number(totalRes[0]?.values?.[0]?.[0] ?? 0);
+    const limit = Math.min(Math.max(filter.limit ?? 20, 1), 200);
+    const offset = Math.max(filter.offset ?? 0, 0);
+    const result = this.db.exec(
+      `SELECT id, started_at, finished_at, duration_ms, trigger_type, trigger_source, ok, error,
+              source_count, inserted, duplicates, bad_lines, failed, ledger_total, created_at
+       FROM ingest_runs ${where} ORDER BY started_at DESC, rowid DESC LIMIT ${limit} OFFSET ${offset}`,
+      params,
+    );
+    const rows: IngestRunRow[] = [];
+    for (const table of result) for (const row of table.values) rows.push(toIngestRunRow(row));
+    return { rows, total };
+  }
+
+  /** 单次采集的逐来源明细（run_id 升序）。 */
+  ingestRunSources(runId: string): IngestRunSourceRow[] {
+    const result = this.db.exec(
+      `SELECT id, run_id, source_id, label, kind, status, inserted, rows, skipped, error, created_at
+       FROM ingest_run_sources WHERE run_id = ? ORDER BY id ASC`,
+      [runId],
+    );
+    const rows: IngestRunSourceRow[] = [];
+    for (const table of result) for (const row of table.values) rows.push(toIngestRunSourceRow(row));
+    return rows;
+  }
+
+  /** 取一次采集的完整记录（含明细）；不存在返回 null。 */
+  ingestRun(id: string): IngestRunWithSources | null {
+    const result = this.db.exec(
+      `SELECT id, started_at, finished_at, duration_ms, trigger_type, trigger_source, ok, error,
+              source_count, inserted, duplicates, bad_lines, failed, ledger_total, created_at
+       FROM ingest_runs WHERE id = ?`,
+      [id],
+    );
+    const row = result[0]?.values?.[0];
+    if (!row) return null;
+    return { ...toIngestRunRow(row), sources: this.ingestRunSources(id) };
+  }
+
+  /** 清理 N 天前的采集历史（含明细）；返回删除的 run 条数。 */
+  async pruneIngestRuns(beforeISO: string): Promise<number> {
+    const idsRes = this.db.exec('SELECT id FROM ingest_runs WHERE started_at < ?', [beforeISO]);
+    const ids = (idsRes[0]?.values ?? []).map(row => String(row[0]));
+    if (!ids.length) return 0;
+    // 分批删除：SQLite 绑定变量有上限（本机 sql.js 实测 40000 个即报 too many SQL variables）；
+    // 自动采集历史在活跃使用下一个月可攒上万条，一次性 IN (...) 会让清理整批失败。
+    const CHUNK = 500;
+    this.db.run('BEGIN');
+    try {
+      for (let i = 0; i < ids.length; i += CHUNK) {
+        const part = ids.slice(i, i + CHUNK);
+        const placeholders = part.map(() => '?').join(',');
+        this.db.run(`DELETE FROM ingest_run_sources WHERE run_id IN (${placeholders})`, part);
+        this.db.run(`DELETE FROM ingest_runs WHERE id IN (${placeholders})`, part);
+      }
+      this.db.run('COMMIT');
+    } catch (error) {
+      this.db.run('ROLLBACK');
+      throw error;
+    }
+    await this.persist();
+    return ids.length;
+  }
+
   /** 按保留天数清理明细。 */
   async pruneBefore(cutoffISOValue: string): Promise<number> {
     this.db.run('DELETE FROM events WHERE time < ?', [cutoffISOValue]);
@@ -425,12 +806,38 @@ export class Ledger {
     return removed;
   }
 
+  /** 剔除指定来源里「零 token」的历史行（适配器修复后清理旧口径留下的脏数据）。 */
+  async purgeZeroTokenRows(sources: string[]): Promise<number> {
+    if (!sources.length) return 0;
+    const placeholders = sources.map(() => '?').join(',');
+    this.db.run(
+      `DELETE FROM events WHERE source IN (${placeholders}) AND COALESCE(tokens_in, 0) + COALESCE(tokens_out, 0) + COALESCE(tokens_cache_read, 0) + COALESCE(tokens_cache_write, 0) <= 0`,
+      sources,
+    );
+    const removed = this.db.getRowsModified();
+    if (removed) await this.persist();
+    return removed;
+  }
+
   /** 一次性迁移：清空旧 rollout JSONL 口径的 zcode 事件，改由 model_usage 全量精确重采。 */
   async purgeLegacyZcode(): Promise<number> {
     this.db.run("DELETE FROM events WHERE source = 'zcode'");
     const removed = this.db.getRowsModified();
     if (removed) await this.persist();
     return removed;
+  }
+
+  /**
+   * 回填指定来源里 model='unknown' 的历史行（适配器修复后把模型名补回来）。
+   * 用途（2026-12-30）：Trae 适配器最初写死 `model:'unknown'`（token_usage 行没有模型字段，
+   * 模型名在另一个 `model_config` 事件里）⇒ 修复前采的 110 条全记成 unknown。
+   * 只改 model 列，不动其它字段；返回实际更新的行数。
+   */
+  async backfillModel(source: string, model: string): Promise<number> {
+    this.db.run("UPDATE events SET model = ? WHERE source = ? AND (model IS NULL OR model = '' OR model = 'unknown')", [model, source]);
+    const updated = this.db.getRowsModified();
+    if (updated) await this.persist();
+    return updated;
   }
 
   /**
@@ -454,20 +861,20 @@ export class Ledger {
   }
 
   /**
-   * 一次性迁移（2026-12-28）：把**商汤小浣熊**的旧行从 'lingxi' 里摘出去。
+   * 一次性迁移（2026-12-28）：**清空** 'lingxi' 的全部历史行。
    * 背景：原先一个适配器同时读 WPS 灵犀（%APPDATA%\WPS 灵犀\...\rollout.jsonl）与
-   * 小浣熊（~/.office-raccoon/agent/log/sessions\*.jsonl），两者被并成来源「WPS 灵犀 / 小浣熊」一行。
+   * 商汤小浣熊（~/.office-raccoon/agent/log/sessions\*.jsonl），两者被并成来源「lingxi」一行。
    * 2026-12-28 拆成两个来源：小浣熊由独立适配器 xiaohuanxiong 负责（读现役目录 agent/sessions/<hash>/session.jsonl）。
    *
-   * 判据：raw_payload 里带 `box-agent-session-trace` 的行就是小浣熊旧格式的行（WPS 灵犀的 rollout 没有这个标记）。
-   * 这些行会被新适配器按新主键重新采集（源文件还在）⇒ 这里先删旧的，避免同一次调用算两遍。
-   * 判不准的不动（raw_payload 缺失的老行原样保留）。
+   * 为什么是「全清」而不是「只删小浣熊那些」：原来区分两家的判据是 raw_payload 里的
+   * `box-agent-session-trace` 标记，而**本轮把 keepRawPayload 默认改成了 false** ⇒ 老库里
+   * 有一批行 raw_payload 已经是 NULL（生产库实测 496 行）⇒ 按标记删会**漏删** ⇒ 那些行会留在
+   * 'lingxi' 里、同时又被新适配器重采一遍 ⇒ 同一次调用算两遍。
+   * 源文件都还在本机（WPS 的 rollout.jsonl / 小浣熊的 agent/sessions）⇒ 全清后下一轮按新适配器重采，
+   * 旧行已删 ⇒ 不会重复。
    */
-  async purgeLingxiRaccoonRows(): Promise<number> {
-    this.db.run(
-      `DELETE FROM events WHERE source = 'lingxi' AND raw_payload IS NOT NULL
-        AND raw_payload LIKE '%box-agent-session-trace%'`,
-    );
+  async purgeLingxiRows(): Promise<number> {
+    this.db.run(`DELETE FROM events WHERE source = 'lingxi'`);
     const removed = this.db.getRowsModified();
     if (removed) await this.persist();
     return removed;
@@ -537,7 +944,8 @@ export class Ledger {
   /** 记录积分/余量快照（幂等）。 */
   async recordCreditSnapshot(input: CreditSnapshotInput): Promise<CreditSnapshotRow> {
     const time = input.time && !Number.isNaN(new Date(input.time).getTime()) ? new Date(input.time).toISOString() : new Date().toISOString();
-    const id = crypto.createHash('sha256').update(`${input.software}|${input.provider}|${input.balance}|${input.unit}|${input.source}`).digest('hex');
+    // 幂等键含时间：同一余额在不同时刻各记一条（余额 100→80→100 时第二次 100 不再被当重复丢弃）
+    const id = crypto.createHash('sha256').update(`${input.software}|${input.provider}|${input.balance}|${input.unit}|${input.source}|${time}`).digest('hex');
     const row: CreditSnapshotRow = {
       id,
       time,
@@ -600,10 +1008,25 @@ export class Ledger {
     return rows;
   }
 
-  /** 积分变动明细（新到旧，默认 200 条）。 */
+  /** 全部积分快照（按时间新到旧，不去重；导出用）。 */
+  allCreditSnapshots(): CreditSnapshotRow[] {
+    const result = this.db.exec('SELECT id, time, software, provider, balance, unit, source, note FROM credit_snapshots ORDER BY time DESC');
+    const rows: CreditSnapshotRow[] = [];
+    for (const table of result) for (const row of table.values) {
+      rows.push({
+        id: String(row[0]), time: String(row[1]), software: String(row[2]), provider: String(row[3]),
+        balance: Number(row[4]), unit: String(row[5]), source: String(row[6]) as CreditSnapshotInput['source'],
+        note: row[7] === null ? null : String(row[7]),
+      });
+    }
+    return rows;
+  }
+
+  /** 积分变动明细（新到旧，默认 200 条；limit=0 表示全部，导出用）。 */
   creditEvents(limit = 200): CreditEventRow[] {
+    const lim = limit <= 0 ? '' : ` LIMIT ${Math.min(Math.max(limit, 1), 1000)}`;
     const result = this.db.exec(
-      `SELECT id, time, software, provider, delta, reason, ref_event_id, basis FROM credit_events ORDER BY time DESC LIMIT ${Math.min(Math.max(limit, 1), 1000)}`,
+      `SELECT id, time, software, provider, delta, reason, ref_event_id, basis FROM credit_events ORDER BY time DESC${lim}`,
     );
     const rows: CreditEventRow[] = [];
     for (const table of result) for (const row of table.values) {
@@ -624,6 +1047,7 @@ export class Ledger {
    *  （DDL/迁移不计入 total_changes，所以建表建索引后由 schemaDirty 强制落一次。） */
   async persist(): Promise<void> {
     if (!this.file) return;
+    if (this.deferDepth > 0) return;           // 延迟落盘期间不写盘（由 flushPersist 统一写一次）
     const changes = this.totalChanges();
     if (!this.schemaDirty && changes === this.contentVersion) return;
     await atomicWrite(this.file, Buffer.from(this.db.export()));

@@ -49,6 +49,47 @@ CREATE TABLE IF NOT EXISTS credit_events (
   basis TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_credit_events_time ON credit_events(time);
+-- 账本元数据（ledger_id 等）：账本身份随库走，源指纹靠它判断「还是不是同一个账本」
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+-- 采集历史：一次采集 = ingest_runs 一行 + 逐来源 ingest_run_sources 一行。
+-- 手动全部 / 手动单采 / 自动采集都记（自动只在有新增或失败时记，避免 15 秒一轮的无变化噪声）。
+CREATE TABLE IF NOT EXISTS ingest_runs (
+  id TEXT PRIMARY KEY,
+  started_at TEXT NOT NULL,
+  finished_at TEXT NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  trigger_type TEXT NOT NULL,
+  trigger_source TEXT,
+  ok INTEGER NOT NULL DEFAULT 1,
+  error TEXT,
+  source_count INTEGER NOT NULL DEFAULT 0,
+  inserted INTEGER NOT NULL DEFAULT 0,
+  duplicates INTEGER NOT NULL DEFAULT 0,
+  bad_lines INTEGER NOT NULL DEFAULT 0,
+  failed INTEGER NOT NULL DEFAULT 0,
+  ledger_total INTEGER,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ingest_runs_started ON ingest_runs(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ingest_runs_trigger ON ingest_runs(trigger_type, started_at DESC);
+CREATE TABLE IF NOT EXISTS ingest_run_sources (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  label TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL,
+  inserted INTEGER NOT NULL DEFAULT 0,
+  rows INTEGER NOT NULL DEFAULT 0,
+  skipped INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ingest_run_sources_run ON ingest_run_sources(run_id);
+CREATE INDEX IF NOT EXISTS idx_ingest_run_sources_status ON ingest_run_sources(run_id, status);
 `;
 
 /** 新增扩展列（老库 ALTER TABLE 补齐，一律 NULL 不回填假值）。 */
@@ -64,6 +105,13 @@ const EXTENSION_COLUMNS: Array<[string, string]> = [
   ['cost_currency', 'TEXT'],
   ['cost_basis', 'TEXT'],
   ['raw_payload', 'TEXT'],
+  // 导出→导入要能复算主键：主键 = hash(列 + dedupeKey/stableKey)，不存下来就还原不出原 id
+  ['dedupe_key', 'TEXT'],
+  ['stable_key', 'TEXT'],
+  // 成本快照（入库即定价）：命中规则身份 / 价目版本 / 定价时刻
+  ['cost_rule_id', 'TEXT'],
+  ['cost_price_version', 'TEXT'],
+  ['cost_priced_at', 'TEXT'],
 ];
 
 const EVENT_COLUMNS = 'id, software, model, upstream, tokens_in, tokens_out, latency_ms, ok, category, time, source';
@@ -109,6 +157,11 @@ export function toEventRow(row: unknown[]): EventRow {
     cost_currency: txtOrNull(row[19]),
     cost_basis: txtOrNull(row[20]),
     raw_payload: txtOrNull(row[21]),
+    dedupe_key: txtOrNull(row[22]),
+    stable_key: txtOrNull(row[23]),
+    cost_rule_id: txtOrNull(row[24]),
+    cost_price_version: txtOrNull(row[25]),
+    cost_priced_at: txtOrNull(row[26]),
   };
 }
 
@@ -125,5 +178,7 @@ export function blankRow(): EventRow {
     http_status: null, error_text: null, tokens_cache_read: null, tokens_cache_write: null,
     tokens_reasoning: null, session_id: null, calls_reported: null,
     cost_amount: null, cost_currency: null, cost_basis: null, raw_payload: null,
+    dedupe_key: null, stable_key: null,
+    cost_rule_id: null, cost_price_version: null, cost_priced_at: null,
   };
 }

@@ -25,6 +25,36 @@ export interface EventRow {
   cost_currency: string | null;
   cost_basis: string | null;
   raw_payload: string | null;
+  /** 幂等键（适配器上报，决定 eventIdOf 的哈希）；无则 NULL。 */
+  dedupe_key: string | null;
+  /** 稳定行键（来源自己的行身份，优先于 dedupeKey）；无则 NULL。 */
+  stable_key: string | null;
+  /** 成本快照：命中的规则身份（ruleIdOf）；NULL = 未命中规则 / 上游上报成本 / 从未定价。 */
+  cost_rule_id: string | null;
+  /** 成本快照：计算时 pricing.json 的版本（vN）。 */
+  cost_price_version: string | null;
+  /** 成本快照：定价时刻（ISO）；NULL = 从未定价（老行 / 未注入费率表时入库）。 */
+  cost_priced_at: string | null;
+}
+
+/** 成本快照（入库即定价：算过一次就定下来，改价 / 过期只影响之后入库的事件）。 */
+export interface PricingSnapshot {
+  amount: number | null;
+  currency: string | null;
+  basis: string | null;
+  ruleId: string | null;
+  priceVersion: string | null;
+  pricedAt: string | null;
+}
+
+/** 重算历史成本的结果（预览与执行同一口径）。 */
+export interface PricingRecalcSummary {
+  scanned: number;
+  changed: number;
+  /** 重算后仍缺成本（没命中任何规则）的行数。 */
+  missing: number;
+  before: Record<string, number>;
+  after: Record<string, number>;
 }
 
 export interface EventFilter {
@@ -46,6 +76,8 @@ export interface SummaryOptions extends EventFilter {
   fillDays?: boolean;
   /** 是否按来源分解 byDay（日历多软件分色按需开启，默认 false）。 */
   breakdownBySource?: boolean;
+  /** 缓存命中率口径：all=全部来源 / cached-only=仅上报过缓存的来源（默认 all）。 */
+  cacheMode?: 'all' | 'cached-only';
 }
 
 export interface SourceBreakdown {
@@ -54,6 +86,8 @@ export interface SourceBreakdown {
   tokensIn: number;
   tokensOut: number;
   costTotal: number;
+  /** 按币种分别合计（不同币种不相加）。 */
+  costByCurrency: Record<string, number>;
 }
 
 export interface DimAggregate {
@@ -73,10 +107,26 @@ export interface DimAggregate {
   missingCost: number;
   /** 按 basis 分布（reported / priced / estimated）。 */
   costBasis: Record<string, number>;
+  /** 含缓存输入总量（按各来源缓存口径换算：exclusive 源 = tokensIn + 缓存，inclusive 源 = max(tokensIn, 缓存)）。 */
+  inputWithCache: number;
   /** 缓存读+写 token 合计（仅含缓存字段的来源有值）。 */
   cacheTokens: number;
-  /** 缓存命中率 = cacheTokens / (tokensIn + cacheTokens)，分母为 0 返回 null。 */
+  /** 缓存命中率 = cacheTokens / inputWithCache（按来源缓存口径，分母为 0 返回 null）。 */
   cacheHitRate: number | null;
+  /** 缓存命中率·全部来源口径（未上报缓存的来源按命中 0 计入分母）。 */
+  cacheHitRateAll: number | null;
+  /** 缓存命中率·仅上报缓存的来源口径（未上报的来源不参与）。 */
+  cacheHitRateCached: number | null;
+  /** cached-only 口径的含缓存输入（分子分母配套，只给命中率用）。 */
+  inputWithCacheCached: number;
+  /** cached-only 口径的缓存读+写合计。 */
+  cacheTokensCached: number;
+  /** 上报过缓存字段（读或写至少一列非 null）的事件数。 */
+  cacheReportedRows: number;
+  /** 当前生效的缓存命中率口径。 */
+  cacheMode: 'all' | 'cached-only';
+  /** 成本按币种分别合计（CNY / USD / points …），不同币种绝不相加。 */
+  costByCurrency: Record<string, number>;
   /** 按来源分解（仅 breakdownBySource=true 时填充）。 */
   bySource?: SourceBreakdown[];
 }
@@ -96,6 +146,16 @@ export interface Summary {
   costTotal: number;
   missingCost: number;
   costBasis: Record<string, number>;
+  inputWithCache: number;
+  cacheTokens: number;
+  cacheHitRate: number | null;
+  cacheHitRateAll: number | null;
+  cacheHitRateCached: number | null;
+  inputWithCacheCached: number;
+  cacheTokensCached: number;
+  cacheReportedRows: number;
+  cacheMode: 'all' | 'cached-only';
+  costByCurrency: Record<string, number>;
   byDay: DimAggregate[];
   byUpstream: DimAggregate[];
   byModel: DimAggregate[];
@@ -158,4 +218,57 @@ export interface CreditEventRow extends CreditEventInput {
   time: string;
   refEventId: string | null;
   basis: 'reported' | 'priced' | 'estimated' | null;
+}
+
+/** 采集历史：一次采集（手动全部 / 手动单采 / 自动）。 */
+export type IngestTriggerType = 'manual-all' | 'manual-one' | 'auto';
+
+export interface IngestRunRow {
+  id: string;
+  started_at: string;
+  finished_at: string;
+  duration_ms: number;
+  trigger_type: IngestTriggerType;
+  trigger_source: string | null;
+  ok: number;
+  error: string | null;
+  source_count: number;
+  inserted: number;
+  duplicates: number;
+  bad_lines: number;
+  failed: number;
+  ledger_total: number | null;
+  created_at: string;
+}
+
+/** 采集历史：某个来源在这一次采集里的结果。 */
+export type IngestSourceStatus = 'changed' | 'unchanged' | 'failed';
+
+export interface IngestRunSourceRow {
+  id: number;
+  run_id: string;
+  source_id: string;
+  label: string;
+  kind: 'bridge' | 'mofang' | 'dsh' | 'custom' | 'adapter';
+  status: IngestSourceStatus;
+  inserted: number;
+  rows: number;
+  skipped: number;
+  error: string | null;
+  created_at: string;
+}
+
+export interface IngestRunWithSources extends IngestRunRow {
+  sources: IngestRunSourceRow[];
+}
+
+/** 采集历史查询条件（分页 + 筛选）。 */
+export interface IngestHistoryFilter {
+  triggerType?: IngestTriggerType | 'all';
+  status?: 'all' | 'changed' | 'failed' | 'unchanged';
+  search?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+  offset?: number;
 }
