@@ -123,6 +123,7 @@ export const xiaohuanxiongAdapter: SourceAdapter = {
     const hits = knownFiles > 0 ? files.filter(file => file in state.files).length : 0;
     const pathsChanged = knownFiles > 0 && hits === 0;
     const events: CallEvent[] = [];
+    let stalled = false;
     for (const file of files) {
       const bytes = await fs.readFile(file).catch(() => null);
       if (!bytes) continue;
@@ -133,13 +134,14 @@ export const xiaohuanxiongAdapter: SourceAdapter = {
       if (lastNewline < 0) continue;
       const sessionId = await readSessionId(file);
       const text = chunk.subarray(0, lastNewline + 1).toString('utf8');
-      let cursor = 0;
+      let cursorBytes = 0;
       let lastModel = '';
       let suspicious = 0;
       let emittedFromFile = 0;
       for (const rawLine of text.split('\n')) {
-        const lineStart = offset + cursor;
-        cursor += rawLine.length + 1;
+        // 必须按 UTF-8 字节推进：行里含中文时字符数 ≠ 字节数，用字符偏移会让下面的回扫切在错位（丢模型名）
+        const lineStart = offset + cursorBytes;
+        cursorBytes += Buffer.byteLength(rawLine, 'utf8') + 1;
         const trimmed = rawLine.trim();
         if (!trimmed) continue;
         let row: Record<string, unknown>;
@@ -178,9 +180,11 @@ export const xiaohuanxiongAdapter: SourceAdapter = {
         emittedFromFile++;
         lastModel = model;
       }
-      state.files[file] = safeAdvanceOffset(offset, lastNewline, suspicious, emittedFromFile);
+      const nextOffset = safeAdvanceOffset(offset, lastNewline, suspicious, emittedFromFile);
+      if (nextOffset === offset && suspicious > 0 && emittedFromFile === 0) stalled = true;
+      state.files[file] = nextOffset;
     }
     // 第一段只读：事件与游标快照交主进程，入账成功后才落盘
-    return { ok: true, emitted: events.length, rows: files.length, events, state, pathsChanged };
+    return { ok: true, emitted: events.length, rows: files.length, events, state, pathsChanged, stalled };
   },
 };
