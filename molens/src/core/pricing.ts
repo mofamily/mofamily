@@ -4,8 +4,11 @@
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { atomicWrite } from '@mofamily/kernel';
 import type { EventRow } from './ledger.ts';
+import { billableInputOf } from './cache-policy.ts';
+export { ruleDupKey, findDuplicateRuleIndex } from './rule-key.ts';
 
 export type CostBasis = 'reported' | 'priced' | 'estimated';
 
@@ -58,13 +61,20 @@ function computeByRule(row: EventRow, rule: PriceRule, basis: CostBasis, docVers
   const cacheRead = row.tokens_cache_read ?? 0;
   const cacheWrite = row.tokens_cache_write ?? 0;
   const reasoning = row.tokens_reasoning ?? 0;
-  const billableInput = Math.max(0, input - cacheRead - cacheWrite);
+  // 可计费输入按**来源自己的缓存口径**算（Anthropic 系 input 不含缓存 ⇒ 不扣；OpenAI 系 input 含缓存 ⇒ 扣掉）
+  const billableInput = billableInputOf(row.source, input, cacheRead, cacheWrite);
+  // 推理 token 去重计价（P1-2）：WorkBuddy / CodeArts / TeleAgent 等来源的 tokens_out 已包含 reasoning，
+  // 未配置 reasoningPer1K 时不能再按 output 单价加一遍（旧版 ?? outputPer1K 导致重复计费）；
+  // 只有规则显式配置了 reasoningPer1K 才把 reasoning 单独计价（0 也算显式配置=免费）。
+  const reasoningCost = typeof rule.reasoningPer1K === 'number'
+    ? (reasoning / 1000) * rule.reasoningPer1K
+    : 0;
   const amount =
     (billableInput / 1000) * rule.inputPer1K +
     (cacheRead / 1000) * (rule.cacheReadPer1K ?? rule.inputPer1K) +
     (cacheWrite / 1000) * (rule.cacheWritePer1K ?? rule.inputPer1K) +
     (output / 1000) * rule.outputPer1K +
-    (reasoning / 1000) * (rule.reasoningPer1K ?? rule.outputPer1K);
+    reasoningCost;
   return {
     amount: Math.round(amount * 1_000_000) / 1_000_000,
     currency: rule.currency,
@@ -116,6 +126,15 @@ export const DEFAULT_STRATEGY_CHAIN: PricingStrategy[] = [
   new NonePricing(),
 ];
 
+/** 规则身份：命中规则的内容指纹（前 16 位 hex）。
+ *  成本快照存它，用来回答「这条成本是按哪条规则、哪一版价目、什么时候算的」。 */
+export function ruleIdOf(rule: PriceRule): string {
+  const key = [rule.upstream, rule.model, rule.software ?? '', rule.effectiveFrom ?? '', rule.effectiveTo ?? '', rule.currency,
+    rule.inputPer1K, rule.outputPer1K, rule.cacheReadPer1K ?? '', rule.cacheWritePer1K ?? '', rule.reasoningPer1K ?? '', rule.pointsPer1K ?? ''].join('|');
+  return crypto.createHash('sha256').update(key).digest('hex').slice(0, 16);
+}
+
+
 /** 费率表落盘路径（dataDir/pricing.json）。 */
 export function pricingFileOf(dataDir: string): string {
   return path.join(dataDir, 'pricing.json');
@@ -147,7 +166,9 @@ export async function loadPricing(dataDir: string): Promise<PricingDoc> {
 export async function savePricing(dataDir: string, doc: PricingDoc): Promise<PricingDoc> {
   const clean: PricingDoc = {
     version: typeof doc.version === 'number' && doc.version > 0 ? Math.round(doc.version) : 1,
-    rules: Array.isArray(doc.rules) ? doc.rules.filter(r => r && typeof r.upstream === 'string' && typeof r.model === 'string') : [],
+    // 与 loadPricing 同口径：上游/模型是字符串、输入/输出单价是有限数字（缺字段规则会算出 NaN）
+    rules: Array.isArray(doc.rules) ? doc.rules.filter(r => r && typeof r.upstream === 'string' && typeof r.model === 'string'
+      && Number.isFinite(r.inputPer1K) && Number.isFinite(r.outputPer1K)) : [],
   };
   await atomicWrite(pricingFileOf(dataDir), JSON.stringify(clean, null, 2));
   return clean;
@@ -205,6 +226,16 @@ export function findDefaultRule(doc: PricingDoc, row: { upstream: string; model:
   return matches[0] ?? null;
 }
 
+/** 生效期起点：纯日期（yyyy-MM-dd）按当地当天 00:00:00 算，带时刻的原样解析。 */
+function startOfDay(value: string): number {
+  return value.length <= 10 ? new Date(`${value}T00:00:00`).getTime() : Date.parse(value);
+}
+
+/** 生效期终点：纯日期按当地当天 23:59:59.999 算（填截止日当天仍生效）。 */
+function endOfDay(value: string): number {
+  return value.length <= 10 ? new Date(`${value}T23:59:59.999`).getTime() : Date.parse(value);
+}
+
 /** 精确规则优先（software > 精确 upstream/model > 通配），再按生效时间过滤。 */
 export function findRule(doc: PricingDoc, row: EventRow, when = new Date()): PriceRule | null {
   const at = when.getTime();
@@ -212,8 +243,8 @@ export function findRule(doc: PricingDoc, row: EventRow, when = new Date()): Pri
     if (rule.upstream !== '*' && rule.upstream !== row.upstream) return false;
     if (!matchModel(rule.model, row.model)) return false;
     if (rule.software && rule.software !== row.software) return false;
-    if (rule.effectiveFrom && Date.parse(rule.effectiveFrom) > at) return false;
-    if (rule.effectiveTo && Date.parse(rule.effectiveTo) < at) return false;
+    if (rule.effectiveFrom && startOfDay(rule.effectiveFrom) > at) return false;
+    if (rule.effectiveTo && endOfDay(rule.effectiveTo) < at) return false;
     return true;
   });
   matches.sort((a, b) => scoreRule(b) - scoreRule(a)
