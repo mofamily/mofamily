@@ -70,7 +70,8 @@ export function upsertNotification(
     && Date.parse(at) - Date.parse(n.at) < MERGE_WINDOW_MS);
   if (same) {
     const merged: AppNotification = { ...same, detail: input.detail, at, count: (same.count ?? 1) + 1 };
-    return list.map(n => (n.id === same.id ? merged : n));
+    // 合并后更新了时间 ⇒ 移到最前（列表按时间新到旧，不移动会出现「刚更新的条目埋在下面」）
+    return [merged, ...list.filter(n => n.id !== same.id)];
   }
   const item: AppNotification = {
     id: input.id ?? `${Date.parse(at)}-${Math.random().toString(36).slice(2, 8)}`,

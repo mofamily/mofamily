@@ -9,17 +9,25 @@ export const OTHER_SLOT = 9;
 /** 9 个色位的可读颜色名（下标 0..8 对应 --viz-series-1..9），供 UI 选色使用，不暴露内部槽位编号。 */
 export const SLOT_COLOR_NAMES = ['墨青', '湖蓝', '陶橙', '紫罗兰', '玫红', '琥珀', '青绿', '朱红', '其他'] as const;
 
-/** 默认单字标识（未知来源取名称首字母大写）。 */
+/**
+ * 单字标识（2026-12-30 统一规则）：**一律取显示名称的第一个字符**（英文首字母大写、中文取首字）。
+ * 旧版为避免同首字母撞车曾人工指定第二词首字母/拼音（Codex→X、AtomCode→T、Qoder→R 等），
+ * 规则不统一且仍有撞车（X/M/L 各两个）。现每款已有独立个性色，角标回归「所见即所得」，
+ * 同字符由色块颜色区分。
+ */
 export const SOURCE_BADGES: Record<string, string> = {
-  workbuddy: 'W', codearts: 'A', minimax: 'M', qwen: 'Q',
-  lingxi: 'L', claude: 'C', atomcode: 'T', codex: 'X', mofang: 'F',
-  dsh: 'D', bridge: 'B', cagent: 'E', zcode: 'Z', autoclaw: 'U', qoder: 'R', 'qoder-cn': 'N',
+  workbuddy: 'W', bridge: '墨', mofang: '墨', dsh: 'D',
+  claude: 'C', codex: 'C', atomcode: 'A', qoder: 'Q', 'qoder-cn': 'Q',
+  codearts: 'C', qwen: '千', qianwen: '千', zcode: 'Z', minimax: 'M',
+  lingxi: 'W', xiaohuanxiong: '商', autoclaw: 'A', cagent: 'C', marvis: 'M',
+  lingma: '灵', pi: 'P', iflow: 'I', teleagent: 'T', trae: 'T', deveco: '华',
 };
 
 /** 首次自动分配顺序（按本机实测占比排序），之后由注册表固化，永不自动重排。 */
 export const DEFAULT_SLOT_ORDER = [
   'workbuddy', 'codearts', 'minimax', 'qwen', 'lingxi', 'claude', 'atomcode', 'codex',
   'codex', 'mofang', 'dsh', 'bridge', 'cagent', 'zcode', 'autoclaw', 'qoder', 'qoder-cn',
+  'teleagent', 'pi', 'iflow', 'trae', 'qianwen', 'deveco',
 ];
 
 /** 来源单字标识（未登记来源取 id 首字母大写，自定义来源去掉 custom- 前缀）。 */
@@ -44,19 +52,46 @@ export function sourceSlot(id: string, colorSlots: ColorSlots): number {
   return OTHER_SLOT;
 }
 
-/** 来源展示色：已注册自定义 hex 直接用，否则取槽位 CSS 变量。 */
+/**
+ * 24 款已适配来源的默认个性色（2026-12-30 确认）：
+ * 读时兜底，**不写入 colorSlots 持久化**；未适配来源统一灰 OTHER。
+ * 优先级：用户手选 hex > 默认个性色 > 历史自动分配的数字槽位 > 其他灰。
+ * 数字槽位是 ensureColorSlots 自动分配的旧值，不代表用户手选，故让位给默认个性色。
+ */
+export const DEFAULT_SOURCE_COLORS: Record<string, string> = {
+  workbuddy: '#2E7D6B', bridge: '#06B6D4', mofang: '#6D28D9', dsh: '#9333EA',
+  claude: '#D97706', codex: '#475569', atomcode: '#2563EB', qoder: '#6366F1',
+  'qoder-cn': '#4338CA', codearts: '#1D4ED8', qwen: '#C026D3', qianwen: '#A21CAF',
+  zcode: '#059669', minimax: '#F59E0B', lingxi: '#E11D48', xiaohuanxiong: '#EA580C',
+  autoclaw: '#0891B2', cagent: '#EC4899', marvis: '#DB2777', lingma: '#0284C7',
+  pi: '#65A30D', iflow: '#84CC16', teleagent: '#0D9488', trae: '#10B981', deveco: '#0EA5E9',
+};
+
+/** 默认色：已适配取个性色，未适配统一「其他」灰。 */
+export function defaultSourceColor(id: string): string {
+  return DEFAULT_SOURCE_COLORS[id] ?? SLOT_HEX_LIGHT[OTHER_SLOT - 1];
+}
+
+/** 来源展示色：用户手选 hex 优先，其次默认个性色，再回落历史槽位 CSS 变量。 */
 export function sourceColorVar(id: string, colorSlots: ColorSlots): string {
   const registered = colorSlots[id];
   if (typeof registered === 'string' && HEX.test(registered)) return registered;
-  return `var(--viz-series-${sourceSlot(id, colorSlots)})`;
+  if (DEFAULT_SOURCE_COLORS[id]) return DEFAULT_SOURCE_COLORS[id];
+  if (typeof registered === 'number' && registered >= 1 && registered <= MAX_SOURCE_SLOTS) {
+    return `var(--viz-series-${registered})`;
+  }
+  return `var(--viz-series-${OTHER_SLOT})`;
 }
 
-/** 供 NColorPicker 使用的当前 hex 值（自定义色直接返回，槽位色按主题解析）。 */
+/** 供 NColorPicker 使用的当前 hex 值：手选 hex > 默认个性色 > 历史槽位（按主题解析）。 */
 export function resolveColorHex(id: string, colorSlots: ColorSlots, dark = false): string {
   const registered = colorSlots[id];
   if (typeof registered === 'string' && HEX.test(registered)) return registered;
+  if (DEFAULT_SOURCE_COLORS[id]) return DEFAULT_SOURCE_COLORS[id];
   const palette = dark ? SLOT_HEX_DARK : SLOT_HEX_LIGHT;
-  return palette[sourceSlot(id, colorSlots) - 1];
+  const slot = typeof registered === 'number' && registered >= 1 && registered <= MAX_SOURCE_SLOTS
+    ? registered : sourceSlot(id, colorSlots);
+  return palette[slot - 1];
 }
 
 /** 首次按全量占比顺序分配 Top8；已注册槽位保持不变，永不自动重排。 */

@@ -19,12 +19,14 @@ export interface MolensSettings {
   sourceNavLayout: 'left' | 'top';
   /** 单价显示口径：per1K（默认）/ per1M（每百万，仅展示换算）。 */
   priceUnit: 'per1K' | 'per1M';
-  /** 时间范围精度：day（到日）/ minute（到时分）。 */
+  /** Token 数量展示单位：cn（中文量级 万/亿/万亿，默认）/ si（国际单位 k/M/B）。 */
+  tokenNumberUnit: 'cn' | 'si';
+  /** 时间范围精度：day（到日）/ minute（到时分秒；值名保留 minute 兼容旧设置）。 */
   timePrecision: 'day' | 'minute';
-  /** 结束时间是否跟随当前时刻（仅 minute 模式生效）。 */
+  /** 结束时间是否跟随当前时刻（仅 minute 精确档生效，秒级刷新）。 */
   followCurrentTime: boolean;
-  /** 自动采集周期（秒）：15 / 60 / 300。 */
-  ingestIntervalSec: 15 | 60 | 300;
+  /** 自动采集周期（秒）：30（默认）/ 60 / 300。 */
+  ingestIntervalSec: 30 | 60 | 300;
   /** 是否在 KPI 中显示延迟 P50/P95。 */
   showLatency: boolean;
   /** 设备级颜色槽位注册表：source id → --viz-series-N（稳定不自动重排）。 */
@@ -49,14 +51,38 @@ export interface MolensSettings {
   healthDegradedThreshold: number;
   /**
    * 是否在账本里保留**原始负载**（源文件那一行原文，截断 16KB）。
-   * 默认 true：**明细以墨镜自己的库为准**——原始行留在这里，用户随时能看、能溯源，不用回源文件现查。
-   * 代价：原始负载占账本大头（实测 189.6MB / 271.2MB），且每次入账都要全量重写整个库
-   * ⇒ 想省空间时可在「设置 → 关于 → 账本管理」里一次性瘦身（先备份账本）。
+   * 默认 false（不留）：原始负载占账本大头（实测 189.6MB / 271.2MB），且可能含提示词片段；
+   * 原始行的权威在源文件（可回源现查）。想留可在「设置 → 通用偏好」里打开，打开后可用「瘦身」一次性清除。
    */
   keepRawPayload: boolean;
   /** 首启引导是否已完成（跑过一次首启引导：回填历史说明 + 一键导入内置价目表）。 */
   onboarded: boolean;
+  /** 成本展示币种：all=分币种并列；CNY / USD / points=只看该币种（不同币种规则不同，绝不相加）。 */
+  costCurrency: 'all' | 'CNY' | 'USD' | 'points';
+  /** 采集历史自动清理开关（默认开）：超过保留天数的采集历史记录自动删除。 */
+  ingestHistoryAutoClean: boolean;
+  /** 采集历史保留天数（默认 30 天；1~720）。 */
+  ingestHistoryRetentionDays: number;
+  /**
+   * 缓存命中率统计口径（2026-12-29）：
+   * - all：所有来源都算（没有缓存字段的来源按缓存命中=0 计入分母）——默认，口径统一
+   * - cached-only：只统计上报过缓存字段的来源（未上报的来源不参与，分母更小、结果更准）
+   */
+  cacheHitRateMode: 'all' | 'cached-only';
+  /**
+   * Trae 临时缓存归档的授权（2026-12-30）：
+   * Trae 的 hub_event_cache 会在任务结束后被 Trae 删除（实测 3MB 文件几分钟内消失）⇒
+   * 墨镜要在临时目录存活期间把完整行复制到自己的数据目录 <dataDir>/trae-archive 才能留痕。
+   * 这是**读别的软件的临时文件并落盘** ⇒ 须用户显式授权才启动归档器（默认 false）。
+   * 用户同意后才会：主进程常驻监听（fs.watch + 500ms 轮询）+ 复制完整行到 dataDir/trae-archive。
+   */
+  traeArchiveConsent: boolean;
 }
+
+/** 采集历史保留天数默认值与允许范围。 */
+export const INGEST_HISTORY_RETENTION_DEFAULT = 30;
+export const INGEST_HISTORY_RETENTION_MIN = 1;
+export const INGEST_HISTORY_RETENTION_MAX = 720;
 
 /** 设置项取值净化：非法/缺省输入一律回落默认值，保证读盘结果始终是合法联合类型。 */
 export function clampPricingMode(value: unknown): MolensSettings['defaultPricingMode'] {
@@ -65,6 +91,10 @@ export function clampPricingMode(value: unknown): MolensSettings['defaultPricing
 
 export function clampSourceNavLayout(value: unknown): MolensSettings['sourceNavLayout'] {
   return value === 'top' ? 'top' : 'left';
+}
+
+export function clampTokenNumberUnit(value: unknown): MolensSettings['tokenNumberUnit'] {
+  return value === 'si' ? 'si' : 'cn';
 }
 
 export function clampPriceUnit(value: unknown): MolensSettings['priceUnit'] {
@@ -76,7 +106,14 @@ export function clampTimePrecision(value: unknown): MolensSettings['timePrecisio
 }
 
 export function clampIngestInterval(value: unknown): MolensSettings['ingestIntervalSec'] {
-  return value === 60 || value === 300 ? value : 15;
+  return value === 60 || value === 300 ? value : 30;
+}
+
+/** 采集历史保留天数：只认合法数字，其余回落默认 30 天。 */
+export function clampIngestHistoryRetentionDays(value: unknown): number {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n)) return INGEST_HISTORY_RETENTION_DEFAULT;
+  return Math.min(INGEST_HISTORY_RETENTION_MAX, Math.max(INGEST_HISTORY_RETENTION_MIN, n));
 }
 
 /** 关闭行为只认两个值，其余一律按默认（最小化到托盘）。 */
@@ -110,6 +147,16 @@ function normalizeColorSlots(value: unknown): Record<string, number | string> {
   return out;
 }
 
+/** 缓存命中率口径：只认两个值，其余一律按 all（所有来源都算）。 */
+export function clampCacheHitRateMode(value: unknown): MolensSettings['cacheHitRateMode'] {
+  return value === 'cached-only' ? 'cached-only' : 'all';
+}
+
+/** 成本展示币种：只认内置三种 + all，其余一律回落 all（分币种并列）。 */
+export function clampCostCurrency(value: unknown): MolensSettings['costCurrency'] {
+  return value === 'CNY' || value === 'USD' || value === 'points' ? value : 'all';
+}
+
 export function clampRetentionDays(value: unknown): number {
   const n = Math.round(Number(value));
   if (!Number.isFinite(n)) return RETENTION_DEFAULT;
@@ -125,12 +172,17 @@ export function settingsFileOf(dataDir: string): string {
 export function defaultSettings(): MolensSettings {
   return {
     retentionDays: RETENTION_DEFAULT, defaultPricingMode: 'builtin', sourceNavLayout: 'left',
-    priceUnit: 'per1K', timePrecision: 'day', followCurrentTime: false, ingestIntervalSec: 15, showLatency: true,
+    priceUnit: 'per1K', tokenNumberUnit: 'cn', timePrecision: 'day', followCurrentTime: false, ingestIntervalSec: 30, showLatency: true,
     colorSlots: {}, calendarFollowWindow: false, calendarIntensityMetric: 'tokens',
     sourceSort: 'calls', sourceRailWidth: 158, closeBehavior: 'tray',
     uiScale: 1,
     healthDegradedThreshold: 0.9,
-    keepRawPayload: true, onboarded: false,
+    keepRawPayload: false, onboarded: false,
+    costCurrency: 'all',
+    cacheHitRateMode: 'all',
+    traeArchiveConsent: true,
+    ingestHistoryAutoClean: true,
+    ingestHistoryRetentionDays: INGEST_HISTORY_RETENTION_DEFAULT,
   };
 }
 
@@ -145,6 +197,7 @@ export async function loadSettings(dataDir: string): Promise<MolensSettings> {
       defaultPricingMode: clampPricingMode(parsed.defaultPricingMode),
       sourceNavLayout: clampSourceNavLayout(parsed.sourceNavLayout),
       priceUnit: clampPriceUnit(parsed.priceUnit),
+      tokenNumberUnit: clampTokenNumberUnit(parsed.tokenNumberUnit),
       timePrecision: clampTimePrecision(parsed.timePrecision),
       followCurrentTime: parsed.followCurrentTime === true,
       ingestIntervalSec: clampIngestInterval(parsed.ingestIntervalSec),
@@ -160,6 +213,11 @@ export async function loadSettings(dataDir: string): Promise<MolensSettings> {
       healthDegradedThreshold: clampHealthThreshold(parsed.healthDegradedThreshold),
       keepRawPayload: parsed.keepRawPayload === true,
       onboarded: parsed.onboarded === true,
+      costCurrency: clampCostCurrency(parsed.costCurrency),
+      cacheHitRateMode: clampCacheHitRateMode(parsed.cacheHitRateMode),
+      traeArchiveConsent: parsed.traeArchiveConsent !== false,
+      ingestHistoryAutoClean: parsed.ingestHistoryAutoClean !== false,
+      ingestHistoryRetentionDays: clampIngestHistoryRetentionDays(parsed.ingestHistoryRetentionDays),
     };
   } catch {
     return defaultSettings();
@@ -173,6 +231,7 @@ export async function saveSettings(dataDir: string, settings: MolensSettings): P
     defaultPricingMode: clampPricingMode(settings.defaultPricingMode),
     sourceNavLayout: clampSourceNavLayout(settings.sourceNavLayout),
     priceUnit: clampPriceUnit(settings.priceUnit),
+    tokenNumberUnit: clampTokenNumberUnit(settings.tokenNumberUnit),
     timePrecision: clampTimePrecision(settings.timePrecision),
     followCurrentTime: settings.followCurrentTime === true,
     ingestIntervalSec: clampIngestInterval(settings.ingestIntervalSec),
@@ -188,6 +247,11 @@ export async function saveSettings(dataDir: string, settings: MolensSettings): P
     healthDegradedThreshold: clampHealthThreshold(settings.healthDegradedThreshold),
     keepRawPayload: settings.keepRawPayload === true,
     onboarded: settings.onboarded === true,
+    costCurrency: clampCostCurrency(settings.costCurrency),
+    cacheHitRateMode: clampCacheHitRateMode(settings.cacheHitRateMode),
+    traeArchiveConsent: settings.traeArchiveConsent !== false,
+    ingestHistoryAutoClean: settings.ingestHistoryAutoClean !== false,
+    ingestHistoryRetentionDays: clampIngestHistoryRetentionDays(settings.ingestHistoryRetentionDays),
   };
   await atomicWrite(settingsFileOf(dataDir), JSON.stringify(normalized, null, 2));
   return normalized;
