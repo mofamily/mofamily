@@ -18,7 +18,7 @@ export function clampInt(value: string | number | null | undefined, fallback: nu
   return Math.min(max, Math.max(min, n));
 }
 
-/** 合法日期/时刻字符串（yyyy-MM-dd 或 yyyy-MM-ddTHH:mm…，且能被 Date 解析）才放行。 */
+/** 合法日期/时刻字符串（yyyy-MM-dd 或 yyyy-MM-ddTHH:mm[:ss[.SSS]]，且能被 Date 解析）才放行。 */
 export function asDayString(input: unknown): string | undefined {
   return typeof input === 'string'
     && (/^\d{4}-\d{2}-\d{2}$/.test(input) || /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(input))
@@ -55,5 +55,6 @@ export function sanitizeSummaryOptions(input: unknown): SummaryOptions {
     ...sanitizeEventFilter(raw),
     fillDays: raw.fillDays !== false,
     breakdownBySource: raw.breakdownBySource === true,
+    cacheMode: raw.cacheMode === 'cached-only' ? 'cached-only' : 'all',
   };
 }

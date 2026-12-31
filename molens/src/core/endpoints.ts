@@ -35,11 +35,14 @@ export async function ensureToken(tokenFile: string): Promise<string> {
 }
 
 /** 路由：GET only；query 解析在 handler 内做。返回 payload 交信封包装。 */
-function route(ledger: Ledger, pathname: string, query: URLSearchParams, healthThreshold = 0.9): Record<string, unknown> {
+function route(ledger: Ledger, pathname: string, query: URLSearchParams, healthThreshold: number | (() => number) = 0.9): Record<string, unknown> {
   if (pathname === '/ledger/health') {
-    return ledger.health(clampInt(query.get('windowHours'), 24, 1, 24 * 365), healthThreshold) as unknown as Record<string, unknown>;
+    const threshold = typeof healthThreshold === 'function' ? healthThreshold() : healthThreshold;
+    return ledger.health(clampInt(query.get('windowHours'), 24, 1, 24 * 365), threshold) as unknown as Record<string, unknown>;
   }
   if (pathname === '/ledger/summary') {
+    // 契约注记：汇总里的 costTotal 是跨币种混合相加的毛合计（含 CNY/USD 混存时无意义），
+    // 消费方请用 costByCurrency 分币种取数；界面与家族消费方都按此口径。
     // query 全是字符串：统一交给 sanitizeSummaryOptions 净化（非法值回落默认，不抛错）
     const opts = sanitizeSummaryOptions({
       days: query.get('days') ?? undefined,
@@ -64,7 +67,7 @@ function route(ledger: Ledger, pathname: string, query: URLSearchParams, healthT
  * 端点服务器。返回实际监听端口（port 传 0 时为系统分配，测试用）。
  * 路由抛 FamilyError → 对应 HTTP status + 稳定 code；未知异常 → 500 兜底，不泄露栈。
  */
-export function startLedgerEndpoints(opts: { ledger: Ledger; port: number; portEnd?: number; token: string; healthThreshold?: number }): Promise<EndpointHandle> {
+export function startLedgerEndpoints(opts: { ledger: Ledger; port: number; portEnd?: number; token: string; healthThreshold?: number | (() => number) }): Promise<EndpointHandle> {
   const listen = (port: number): Promise<EndpointHandle> => {
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
