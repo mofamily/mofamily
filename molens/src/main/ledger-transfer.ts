@@ -13,9 +13,11 @@ import { app, dialog, ipcMain, type BrowserWindow } from 'electron';
 import type { CallEvent } from '@mofamily/kernel';
 import type { Ledger } from '../core/ledger.ts';
 import type { NotificationKind, NotificationLevel } from '../core/notifications.ts';
+import { logInfo, logError } from './log.ts';
+import { explicitTransferFile } from '../core/transfer-file.ts';
 import {
   EXPORT_SCHEMA, toExportEventRow, toExportCreditSnapshot, toExportCreditEvent,
-  eventFromExportRow, exportedEventIsConsistent, parseExportRecord, parseExportManifest,
+  eventFromExportRow, exportedEventIsConsistent, parseExportRecord, parseExportManifest, snapshotFromExportRow,
   type ExportManifest,
 } from '../core/ledger-portability.ts';
 
@@ -47,8 +49,9 @@ export function registerLedgerTransferIpc(deps: LedgerTransferDeps): void {
     const days = typeof payload.days === 'number' && Number.isFinite(payload.days) ? Math.max(0, Math.floor(payload.days)) : 30;
     const includeRawPayload = payload.includeRawPayload === true;
     const stamp = new Date().toISOString().slice(0, 10);
-    // 给了 file 就直接写（脚本化/自检用）；否则弹系统对话框让用户选位置。
-    let target = typeof payload.file === 'string' && payload.file ? payload.file : '';
+    // P2-11：生产环境忽略 renderer 传入的 file，只走系统对话框；仅自检脚本（显式环境变量）可直接指定路径。
+    const allowFilePath = process.env.MOLENS_TEST_ALLOW_FILE_PATH === '1';
+    let target = explicitTransferFile(payload, allowFilePath);
     if (!target) {
       const options: Electron.SaveDialogOptions = {
         title: '导出墨镜账本',
@@ -61,8 +64,8 @@ export function registerLedgerTransferIpc(deps: LedgerTransferDeps): void {
       target = save.filePath;
     }
     const filter = { days };
-    const snapshots = ledger.creditSnapshots();
-    const creditEvents = ledger.creditEvents();
+    const snapshots = ledger.allCreditSnapshots();
+    const creditEvents = ledger.creditEvents(0);
     const manifest: ExportManifest = {
       schema: EXPORT_SCHEMA,
       exportedAt: new Date().toISOString(),
@@ -70,6 +73,9 @@ export function registerLedgerTransferIpc(deps: LedgerTransferDeps): void {
       appVersion: app.getVersion(),
       counts: { events: ledger.countEvents(filter), creditSnapshots: snapshots.length, creditEvents: creditEvents.length },
       options: { includeRawPayload, days },
+      // 如实声明「本文件可能含算不出主键的老行」：导入方据此对这些行信任导出的 id，
+      // 而不是把它们当坏行丢掉（否则换机/重装会静默丢整段历史）。2026-12-28 修。
+      ...(ledger.countRowsWithoutKeys() > 0 ? { mayContainLegacyIds: true } : {}),
     };
     const out = fsSync.createWriteStream(target, { encoding: 'utf8' });
     const writeLine = (value: unknown): Promise<void> => new Promise((resolve, reject) => {
@@ -90,17 +96,22 @@ export function registerLedgerTransferIpc(deps: LedgerTransferDeps): void {
         kind: 'system', level: 'success', title: '账本导出完成',
         detail: `${manifest.counts.events} 条事件 + ${snapshots.length} 条积分快照 + ${creditEvents.length} 条积分变动`,
       });
+      logInfo('transfer', `导出完成 · ${manifest.counts.events} 条事件 + ${snapshots.length} 条积分快照 + ${creditEvents.length} 条积分变动 → ${target}（范围 days=${days}，含原始负载=${includeRawPayload}）`);
       return { ok: true, file: target, count: manifest.counts.events, credits: snapshots.length + creditEvents.length, includeRawPayload };
     } catch (error) {
       out.destroy();
       const message = (error as Error).message;
       deps.notify({ kind: 'system', level: 'error', title: '账本导出失败', detail: message });
+      logError('transfer', `导出失败：${message}`);
       return { ok: false, error: message };
     }
   });
 
-  ipcMain.handle('molens:ledger-import', async (_event, input: unknown) => {  const payload = (input && typeof input === 'object' ? input : {}) as { file?: string };
-    let file = typeof payload.file === 'string' && payload.file ? payload.file : '';
+  ipcMain.handle('molens:ledger-import', async (_event, input: unknown) => {
+    const payload = (input && typeof input === 'object' ? input : {}) as { file?: string };
+    // P2-11：同导出——生产环境忽略 file，必须走系统打开对话框。
+    const allowFilePath = process.env.MOLENS_TEST_ALLOW_FILE_PATH === '1';
+    let file = explicitTransferFile(payload, allowFilePath);
     if (!file) {
       const options: Electron.OpenDialogOptions = {
         title: '导入墨镜账本',
@@ -120,7 +131,16 @@ export function registerLedgerTransferIpc(deps: LedgerTransferDeps): void {
     let badLines = 0;
     let credits = 0;
     let seen = 0;
-    const batch: Array<{ id: string; event: CallEvent }> = [];
+    const batch: Array<{ id: string; event: CallEvent; snapshot: ReturnType<typeof snapshotFromExportRow> }> = [];
+    // 导入期间延迟落盘：积分记录逐条 persist 会把整库重写 N 次，结束时统一写一次
+    // 引用计数配对（P2-13）：只释放自己这一层，绝不强制归零影响并发的采集轮。
+    ledger.setPersistDeferred(true);
+    let deferReleased = false;
+    const releaseDefer = async (): Promise<void> => {
+      if (deferReleased) return;
+      deferReleased = true;
+      await ledger.releasePersistDeferred();
+    };
     const flush = async (): Promise<void> => {
       if (!batch.length) return;
       const written = await ledger.insertExportedEvents(batch);
@@ -141,11 +161,12 @@ export function registerLedgerTransferIpc(deps: LedgerTransferDeps): void {
         const record = parseExportRecord(trimmed);
         if (!record) { badLines++; continue; }
         if (record.type === 'event') {
-          // 主键自洽校验：导出 id 与按列还原后算出的 id 不一致 ⇒ 这行不可信，按坏行跳过
-          if (!exportedEventIsConsistent(record)) { badLines++; continue; }
+          // 主键自洽校验：导出 id 与按列还原后算出的 id 不一致 ⇒ 这行不可信，按坏行跳过。
+          // 老库行（key 列是 NULL、主键含当时的 dedupeKey）算不出原 id ⇒ 依 manifest 的声明信任导出 id。
+          if (!exportedEventIsConsistent(record, { trustLegacyIds: manifest?.mayContainLegacyIds === true })) { badLines++; continue; }
           const event = eventFromExportRow(record);
           if (!event) { badLines++; continue; }
-          batch.push({ id: record.id, event });
+          batch.push({ id: record.id, event, snapshot: snapshotFromExportRow(record) });
           if (batch.length >= 2000) await flush();
         } else if (record.type === 'creditSnapshot') {
           const source = record.source;
@@ -169,15 +190,23 @@ export function registerLedgerTransferIpc(deps: LedgerTransferDeps): void {
         if (seen % 2000 === 0) portabilityProgress('import', seen, manifest?.counts.events ?? 0);
       }
       await flush();
+      await releaseDefer();
       deps.notify({
         kind: 'system', level: added > 0 ? 'success' : 'info', title: '账本导入完成',
         detail: `新增 ${added} 条，重复 ${duplicates} 条，坏行 ${badLines} 条，积分 ${credits} 条`,
       });
+      logInfo('transfer', `导入完成 · 新增 ${added} 条，重复 ${duplicates} 条，坏行 ${badLines} 条，积分 ${credits} 条 ← ${file}`);
       return { ok: true, added, duplicates, badLines, credits, file };
     } catch (error) {
+      await releaseDefer().catch(() => {});
       const message = (error as Error).message;
       deps.notify({ kind: 'system', level: 'error', title: '账本导入失败', detail: message });
+      logError('transfer', `导入失败：${message}`);
       return { ok: false, error: message };
+    } finally {
+      // 兜底：首行不是 manifest 时的**提前 return** 也会走到这里。
+      // releaseDefer 幂等：正常/异常路径已释放过则不再重复减计数，提前 return 也能可靠归还本层延迟。
+      await releaseDefer().catch(() => {});
     }
   });
 

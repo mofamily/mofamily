@@ -39,6 +39,8 @@ const api = {
   pricingValidate: (jsonText: unknown) => invoke('molens:pricing-validate', jsonText),
   pricingImport: (input: unknown) => invoke('molens:pricing-import', input),
   pricingImportDefaults: (input: unknown) => invoke('molens:pricing-import-defaults', input),
+  pricingRecalcPreview: (days: number) => invoke('molens:pricing-recalc-preview', { days }),
+  pricingRecalc: (days: number) => invoke('molens:pricing-recalc', { days }),
   ingestStatus: () => invoke('molens:ingest-status'),
   sourceStates: () => invoke('molens:source-states'),
   ingestSource: (id: string) => invoke('molens:ingest-source', id),
@@ -56,6 +58,9 @@ const api = {
   settingsSave: (patch: unknown) => invoke('molens:settings-save', patch),
   cleanupPreview: (retentionDays?: number) => invoke('molens:cleanup-preview', retentionDays),
   cleanup: () => invoke('molens:cleanup'),
+  logsInfo: () => invoke('molens:logs-info'),
+  logsRecent: (lines: number) => invoke('molens:logs-recent', lines),
+  logsOpen: () => invoke('molens:logs-open'),
   themeGet: () => invoke('molens:theme-get'),
   setTheme: (choice: string) => invoke('molens:set-theme', choice),
   onNativeThemeChanged: (listener: (dark: boolean) => void) => {
@@ -91,6 +96,10 @@ const api = {
     ipcRenderer.on('molens:notifications-changed', handler);
     return () => ipcRenderer.removeListener('molens:notifications-changed', handler);
   },
+  // ── 采集历史 ──
+  ingestHistory: (filter: unknown) => invoke('molens:ingest-history', filter),
+  ingestHistoryDetail: (id: string) => invoke('molens:ingest-history-detail', id),
+  ingestHistoryClean: (days?: number) => invoke('molens:ingest-history-clean', days),
 };
 
 contextBridge.exposeInMainWorld('molens', api);
